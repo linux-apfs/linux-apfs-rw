@@ -39,6 +39,10 @@ static int apfs_drec_from_query(struct apfs_query *query, struct apfs_drec *drec
 		apfs_err(sb, "value is too small (%d)", query->len);
 		return -EFSCORRUPTED;
 	}
+	if (namelen - 1 > APFS_NAME_LEN) {
+		apfs_err(sb, "filename is too long (%d)", namelen);
+		return -EFSCORRUPTED;
+	}
 
 	de = (struct apfs_drec_val *)(raw + query->off);
 	if (hashed) {
@@ -151,27 +155,48 @@ fail:
  * @dir:	parent directory
  * @child:	filename
  * @ino:	on return, the inode number found
+ * @truename_p:	on return, the actual on-disk name (allocated here)
+ * @truelen_p:	on return, the actual on-disk filename length
  *
  * Returns 0 and the inode number (which is the cnid of the file
- * record); otherwise, return the appropriate error code.
+ * record); otherwise, return the appropriate error code. @truename_p and
+ * @truelen_p get set to the actual name of the directory record (which the
+ * caller must free after use), or left as 0 if @child was an exact match.
  */
-int apfs_inode_by_name(struct inode *dir, const struct qstr *child, u64 *ino)
+int apfs_inode_by_name(struct inode *dir, const struct qstr *child, u64 *ino, char **truename_p, int *truelen_p)
 {
 	struct super_block *sb = dir->i_sb;
 	struct apfs_nxsb_info *nxi = APFS_NXI(sb);
-	struct apfs_query *query;
+	struct apfs_query *query = NULL;
 	struct apfs_drec drec;
+	char *truename = NULL;
 	int err = 0;
 
 	down_read(&nxi->nx_big_sem);
 	query = apfs_dentry_lookup(dir, child, &drec);
 	if (IS_ERR(query)) {
 		err = PTR_ERR(query);
+		query = NULL;
 		goto out;
 	}
 	*ino = drec.ino;
-	apfs_free_query(query);
+
+	if (child->len == drec.name_len && memcmp(child->name, drec.name, child->len) == 0) {
+		*truename_p = NULL;
+		*truelen_p = 0;
+	} else {
+		truename = kmalloc(drec.name_len + 1, GFP_KERNEL);
+		if (!truename) {
+			err = -ENOMEM;
+			goto out;
+		}
+		memcpy(truename, drec.name, drec.name_len + 1);
+		*truename_p = truename;
+		*truelen_p = drec.name_len;
+	}
+
 out:
+	apfs_free_query(query);
 	up_read(&nxi->nx_big_sem);
 	return err;
 }

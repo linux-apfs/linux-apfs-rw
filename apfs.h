@@ -964,8 +964,7 @@ extern void apfs_query_direct_forward(struct apfs_query *query);
 extern int apfs_compress_get_size(struct inode *inode, loff_t *size);
 
 /* dir.c */
-extern int apfs_inode_by_name(struct inode *dir, const struct qstr *child,
-			      u64 *ino);
+extern int apfs_inode_by_name(struct inode *dir, const struct qstr *child, u64 *ino, char **truename_p, int *truelen_p);
 extern int apfs_mkany(struct inode *dir, struct dentry *dentry,
 		      umode_t mode, dev_t rdev, const char *symname);
 
@@ -1234,7 +1233,6 @@ extern const struct inode_operations apfs_file_inode_operations;
 /* namei.c */
 extern const struct inode_operations apfs_dir_inode_operations;
 extern const struct inode_operations apfs_special_inode_operations;
-extern const struct dentry_operations apfs_dentry_operations;
 
 /* symlink.c */
 extern const struct inode_operations apfs_symlink_inode_operations;
