@@ -25,12 +25,10 @@ static const char *apfs_get_link(struct dentry *dentry, struct inode *inode,
 	int err;
 	int size;
 
-	down_read(&nxi->nx_big_sem);
+	if (!dentry)
+		return ERR_PTR(-ECHILD);
 
-	if (!dentry) {
-		err = -ECHILD;
-		goto fail;
-	}
+	down_read(&nxi->nx_big_sem);
 
 	size = __apfs_xattr_get(inode, APFS_XATTR_NAME_SYMLINK,
 				NULL /* buffer */, 0 /* size */);
