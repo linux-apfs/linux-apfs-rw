@@ -226,6 +226,10 @@ static int apfs_compress_file_read_block(struct apfs_compress_file_data *fd, lof
 		csize = comp_data->size - sizeof(struct apfs_compress_hdr);
 	}
 
+	if (csize == 0) {
+		apfs_err(sb, "compressed block has no data");
+		return -EFSCORRUPTED;
+	}
 	cdata = kvmalloc(csize, GFP_KERNEL);
 	if (!cdata)
 		return -ENOMEM;
