@@ -391,8 +391,10 @@ static struct apfs_node *apfs_create_node(struct super_block *sb, u32 storage)
 		}
 		eph_info = &nxi->nx_eph_list[nxi->nx_eph_count++];
 		eph_info->object = kzalloc(sb->s_blocksize, GFP_KERNEL);
-		if (!eph_info->object)
+		if (!eph_info->object) {
+			nxi->nx_eph_count--;
 			return ERR_PTR(-ENOMEM);
+		}
 		eph_info->size = sb->s_blocksize;
 		oid = eph_info->oid = le64_to_cpu(msb_raw->nx_next_oid);
 		le64_add_cpu(&msb_raw->nx_next_oid, 1);
@@ -452,10 +454,12 @@ static struct apfs_node *apfs_create_node(struct super_block *sb, u32 storage)
 	return node;
 
 fail:
-	if (storage == APFS_OBJ_EPHEMERAL)
+	if (storage == APFS_OBJ_EPHEMERAL) {
 		kfree(raw);
-	else
+		nxi->nx_eph_count--;
+	} else {
 		brelse(bh);
+	}
 	raw = NULL;
 	bh = NULL;
 	return ERR_PTR(err);
