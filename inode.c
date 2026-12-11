@@ -454,6 +454,12 @@ static int apfs_crypto_get_key(struct super_block *sb, u64 crypto_id, struct apf
 	ret = apfs_btree_query(sb, &query);
 	if (ret)
 		goto out;
+
+	if (query->len < sizeof(*raw_val)) {
+		apfs_err(sb, "bad value length in crypto state record");
+		ret = -EFSCORRUPTED;
+		goto out;
+	}
 	raw = query->node->object.data;
 	raw_val = (void *)raw + query->off;
 
@@ -463,6 +469,11 @@ static int apfs_crypto_get_key(struct super_block *sb, u64 crypto_id, struct apf
 		goto out;
 	}
 
+	if (query->len < sizeof(*raw_val) + pfk_len) {
+		apfs_err(sb, "bad reported crypto state record key length");
+		ret = -EFSCORRUPTED;
+		goto out;
+	}
 	memcpy(val, raw_val, sizeof(*val) + pfk_len);
 
 out:
