@@ -1148,6 +1148,7 @@ static int apfs_find_primary_link(struct inode *inode, char **name, u64 *parent)
 		if (err == -ENODATA) /* No more link records */
 			break;
 		kfree(*name);
+		*name = NULL;
 		if (err) {
 			apfs_err(sb, "query failed for ino 0x%llx", apfs_ino(inode));
 			goto fail;
