@@ -365,7 +365,7 @@ int apfs_crypto_adj_refcnt(struct super_block *sb, u64 crypto_id, int delta)
 	ret = apfs_query_join_transaction(query);
 	if (ret) {
 		apfs_err(sb, "query join failed");
-		return ret;
+		goto out;
 	}
 	raw = query->node->object.data;
 	raw_val = (void *)raw + query->off;
