@@ -37,6 +37,7 @@ static struct dentry *apfs_lookup(struct inode *dir, struct dentry *dentry,
 
 	inode = apfs_iget(dir->i_sb, ino);
 	if (IS_ERR(inode)) {
+		kfree(truename);
 		apfs_err(dir->i_sb, "iget failed");
 		return ERR_CAST(inode);
 	}
