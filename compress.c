@@ -251,6 +251,11 @@ static int apfs_compress_file_read_block(struct apfs_compress_file_data *fd, lof
 			bsize = res;
 			res = 0;
 		} else if ((cdata[0] & 0x0F) == 0x0F) {
+			if (bsize < csize - 1) {
+				apfs_err(sb, "uncompressed zlib block is too long");
+				res = -EFSCORRUPTED;
+				goto fail;
+			}
 			memcpy(tmp, &cdata[1], csize - 1);
 			bsize = csize - 1;
 		} else {
@@ -262,6 +267,11 @@ static int apfs_compress_file_read_block(struct apfs_compress_file_data *fd, lof
 	case APFS_COMPRESS_LZVN_RSRC:
 	case APFS_COMPRESS_LZVN_ATTR:
 		if (cdata[0] == 0x06) {
+			if (bsize < csize - 1) {
+				apfs_err(sb, "uncompressed lzvn block is too long");
+				res = -EFSCORRUPTED;
+				goto fail;
+			}
 			memcpy(tmp, &cdata[1], csize - 1);
 			bsize = csize - 1;
 		} else {
@@ -285,6 +295,11 @@ static int apfs_compress_file_read_block(struct apfs_compress_file_data *fd, lof
 			}
 			res = 0;
 		} else if ((cdata[0] & 0x0F) == 0x0F) {
+			if (bsize < csize - 1) {
+				apfs_err(sb, "uncompressed lzbitmap block is too long");
+				res = -EFSCORRUPTED;
+				goto fail;
+			}
 			memcpy(tmp, &cdata[1], csize - 1);
 			bsize = csize - 1;
 		} else {
@@ -306,6 +321,11 @@ static int apfs_compress_file_read_block(struct apfs_compress_file_data *fd, lof
 			bsize = res;
 			res = 0;
 		} else {
+			if (bsize < csize - 1) {
+				apfs_err(sb, "uncompressed lzfse block is too long");
+				res = -EFSCORRUPTED;
+				goto fail;
+			}
 			/* cdata[0] == 0xff, apparently */
 			memcpy(tmp, &cdata[1], csize - 1);
 			bsize = csize - 1;
@@ -313,6 +333,11 @@ static int apfs_compress_file_read_block(struct apfs_compress_file_data *fd, lof
 		break;
 	case APFS_COMPRESS_PLAIN_RSRC:
 	case APFS_COMPRESS_PLAIN_ATTR:
+		if (bsize < csize - 1) {
+			apfs_err(sb, "uncompressed block is too long");
+			res = -EFSCORRUPTED;
+			goto fail;
+		}
 		memcpy(tmp, &cdata[1], csize - 1);
 		bsize = csize - 1;
 		break;
