@@ -299,15 +299,6 @@ int apfs_read_ephemeral_objects(struct super_block *sb)
 	u32 desc_index, desc_blks, desc_len, i;
 	int err;
 
-	if (nxi->nx_eph_list) {
-		apfs_alert(sb, "attempt to reread ephemeral object list");
-		return -EFSCORRUPTED;
-	}
-	nxi->nx_eph_list = kzalloc(APFS_EPHEMERAL_LIST_SIZE, GFP_KERNEL);
-	if (!nxi->nx_eph_list)
-		return -ENOMEM;
-	nxi->nx_eph_count = 0;
-
 	desc_base = le64_to_cpu(raw_sb->nx_xp_desc_base);
 	desc_index = le32_to_cpu(raw_sb->nx_xp_desc_index);
 	desc_blks = le32_to_cpu(raw_sb->nx_xp_desc_blocks);
@@ -316,6 +307,15 @@ int apfs_read_ephemeral_objects(struct super_block *sb)
 		apfs_err(sb, "the checkpoint descriptor area seems empty");
 		return -EFSCORRUPTED;
 	}
+
+	if (nxi->nx_eph_list) {
+		apfs_alert(sb, "attempt to reread ephemeral object list");
+		return -EFSCORRUPTED;
+	}
+	nxi->nx_eph_list = kzalloc(APFS_EPHEMERAL_LIST_SIZE, GFP_KERNEL);
+	if (!nxi->nx_eph_list)
+		return -ENOMEM;
+	nxi->nx_eph_count = 0;
 
 	/* Last block in the area is superblock; the rest are mapping blocks */
 	for (i = 0; i < desc_len - 1; ++i) {
