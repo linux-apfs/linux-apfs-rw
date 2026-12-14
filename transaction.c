@@ -277,6 +277,7 @@ static int apfs_read_single_cpm_block(struct super_block *sb, u64 cpm_bno)
 		}
 	}
 
+	err = 0;
 out:
 	brelse(bh);
 	cpm = NULL;
