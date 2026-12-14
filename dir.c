@@ -1485,7 +1485,7 @@ out_abort:
  * Returns 0 on success, or a negative error code in case of failure, which may
  * be -ENODATA if there are no orphan files.
  */
-u64 apfs_any_orphan_ino(struct super_block *sb, u64 *ino_p)
+int apfs_any_orphan_ino(struct super_block *sb, u64 *ino_p)
 {
 	struct apfs_sb_info *sbi = APFS_SB(sb);
 	struct apfs_query *query = NULL;

@@ -1018,7 +1018,7 @@ extern int apfs_link(struct dentry *old_dentry, struct inode *dir,
 extern int apfs_unlink(struct inode *dir, struct dentry *dentry);
 extern int apfs_rmdir(struct inode *dir, struct dentry *dentry);
 extern int apfs_delete_orphan_link(struct inode *inode);
-extern u64 apfs_any_orphan_ino(struct super_block *sb, u64 *ino_p);
+extern int apfs_any_orphan_ino(struct super_block *sb, u64 *ino_p);
 
 /* extents.c */
 extern int apfs_extent_from_query(struct apfs_query *query,
