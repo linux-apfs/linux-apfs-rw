@@ -615,6 +615,11 @@ static int apfs_write_ephemeral_objects(struct super_block *sb)
 	desc_limit = desc_blks >> 2;
 	data_limit = data_blks >> 2;
 
+	if (!desc_blks || !data_blks) {
+		apfs_err(sb, "checkpoint area seems to have no blocks");
+		return -EFSCORRUPTED;
+	}
+
 	for (i = 0; i < nxi->nx_eph_count; ++i) {
 		if (data_len == data_limit) {
 			apfs_err(sb, "too many checkpoint data blocks");
