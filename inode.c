@@ -368,6 +368,11 @@ int apfs_crypto_adj_refcnt(struct super_block *sb, u64 crypto_id, int delta)
 		goto out;
 	}
 	raw = query->node->object.data;
+	if (query->len < sizeof(*raw_val)) {
+		apfs_err(sb, "bad reported crypto state record key length");
+		ret = -EFSCORRUPTED;
+		goto out;
+	}
 	raw_val = (void *)raw + query->off;
 
 	le32_add_cpu(&raw_val->refcnt, delta);
@@ -412,6 +417,11 @@ static int apfs_crypto_set_key(struct super_block *sb, u64 crypto_id, struct apf
 		goto out;
 	}
 	raw = query->node->object.data;
+	if (query->len < sizeof(*raw_val)) {
+		apfs_err(sb, "bad reported crypto state record key length");
+		ret = -EFSCORRUPTED;
+		goto out;
+	}
 	raw_val = (void *)raw + query->off;
 
 	new_val->refcnt = raw_val->refcnt;
