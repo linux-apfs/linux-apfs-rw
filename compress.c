@@ -230,6 +230,18 @@ static int apfs_compress_file_read_block(struct apfs_compress_file_data *fd, lof
 		apfs_err(sb, "compressed block has no data");
 		return -EFSCORRUPTED;
 	}
+	if (csize >= APFS_COMPRESS_BLOCK << 3) {
+		/*
+		 * Avoid putting too much pressure on kvmalloc() if the
+		 * filesystem is malicious. I don't know the actual maximum
+		 * size of the compressed blocks but it wouldn't make sense for
+		 * them to be more than a few bytes bigger than their
+		 * decompression. This arbitrary bound should be way more than
+		 * enough.
+		 */
+		apfs_err(sb, "compressed block is suspiciously large");
+		return -EFSCORRUPTED;
+	}
 	cdata = kvmalloc(csize, GFP_KERNEL);
 	if (!cdata)
 		return -ENOMEM;
