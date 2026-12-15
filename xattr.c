@@ -766,6 +766,9 @@ int apfs_xattr_set(struct inode *inode, const char *name, const void *value,
 			goto done;
 		} else if (flags & XATTR_REPLACE) {
 			goto done;
+		} else if (!value) {
+			ret = 0;
+			goto done;
 		}
 	} else if (flags & XATTR_CREATE) {
 		ret = -EEXIST;
