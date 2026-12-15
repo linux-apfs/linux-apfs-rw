@@ -16,6 +16,10 @@
  * of records fits in the index. Without this check a crafted filesystem could
  * pretend to have too many records, and calls to apfs_node_locate_key() and
  * apfs_node_locate_value() would read beyond the limits of the node.
+ *
+ * Also verifies that the reported key and free areas fit in the block, to
+ * prevent out-of-bound operations when the index gets extended and they keys
+ * need to get moved.
  */
 static bool apfs_node_is_valid(struct super_block *sb,
 			       struct apfs_node *node)
@@ -24,7 +28,11 @@ static bool apfs_node_is_valid(struct super_block *sb,
 	int index_size = node->key - sizeof(struct apfs_btree_node_phys);
 	int entry_size;
 
-	if (node->key > sb->s_blocksize)
+	/*
+	 * I could just check the value offset, but checking them all makes it
+	 * more clear that there is no risk from integer overflows.
+	 */
+	if (node->key > sb->s_blocksize || node->free > sb->s_blocksize || node->val > sb->s_blocksize)
 		return false;
 
 	entry_size = (apfs_node_has_fixed_kv_size(node)) ?
