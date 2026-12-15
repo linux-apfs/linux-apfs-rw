@@ -692,6 +692,33 @@ static int apfs_xattr_dstream_from_query(struct apfs_query *query, struct apfs_d
 	return 0;
 }
 
+static int apfs_xattr_dstream_cleanup(int err, struct apfs_dstream_info *dstream)
+{
+	struct super_block *sb = NULL;
+	int trunc_err;
+
+	if (!dstream)
+		return err;
+	sb = dstream->ds_sb;
+
+	trunc_err = apfs_truncate(dstream, 0);
+	if (trunc_err) {
+		/*
+		 * We want the transaction to get aborted, but that might not
+		 * happen with ENODATA and EEXIST. I don't know if those errors
+		 * can actually show up here, but if they do make sure they
+		 * don't bubble up.
+		 */
+		apfs_err(sb, "truncation failed for dstream 0x%llx (err: %d)", dstream->ds_id, trunc_err);
+		if (trunc_err == -ENODATA || trunc_err == -EEXIST)
+			err = -EFSCORRUPTED;
+		else
+			err = trunc_err;
+	}
+	kfree(dstream);
+	return err;
+}
+
 /**
  * apfs_xattr_set - Write a named attribute
  * @inode:	inode the attribute will belong to
@@ -712,15 +739,15 @@ int apfs_xattr_set(struct inode *inode, const char *name, const void *value,
 	int key_len, val_len;
 	struct apfs_xattr_key *raw_key = NULL;
 	struct apfs_xattr_val *raw_val = NULL;
-	struct apfs_dstream_info *valid_dstream = NULL;
-	struct apfs_dstream_info *bad_dstream = NULL;
-	int ret, cleanup_err;
+	struct apfs_dstream_info *new_dstream = NULL;
+	struct apfs_dstream_info *old_dstream = NULL;
+	int ret;
 
 	if (size > APFS_XATTR_MAX_EMBEDDED_SIZE) {
-		valid_dstream = apfs_create_xattr_dstream(sb, value, size);
-		if (IS_ERR(valid_dstream)) {
+		new_dstream = apfs_create_xattr_dstream(sb, value, size);
+		if (IS_ERR(new_dstream)) {
 			apfs_err(sb, "failed to set xattr dstream for ino 0x%llx", apfs_ino(inode));
-			return PTR_ERR(valid_dstream);
+			return PTR_ERR(new_dstream);
 		}
 	}
 
@@ -738,13 +765,9 @@ int apfs_xattr_set(struct inode *inode, const char *name, const void *value,
 			apfs_err(sb, "query failed for id 0x%llx (%s)", cnid, name);
 			goto done;
 		} else if (flags & XATTR_REPLACE) {
-			bad_dstream = valid_dstream;
-			valid_dstream = NULL;
 			goto done;
 		}
 	} else if (flags & XATTR_CREATE) {
-		bad_dstream = valid_dstream;
-		valid_dstream = NULL;
 		ret = -EEXIST;
 		goto done;
 	} else if (!value) {
@@ -754,7 +777,7 @@ int apfs_xattr_set(struct inode *inode, const char *name, const void *value,
 		goto done;
 	} else {
 		/* Remember the old dstream to clean it up later */
-		ret = apfs_xattr_dstream_from_query(query, &bad_dstream);
+		ret = apfs_xattr_dstream_from_query(query, &old_dstream);
 		if (ret) {
 			apfs_err(sb, "failed to get the old dstream");
 			goto done;
@@ -767,8 +790,8 @@ int apfs_xattr_set(struct inode *inode, const char *name, const void *value,
 		goto done;
 	}
 
-	if (valid_dstream)
-		val_len = apfs_build_dstream_xattr_val(valid_dstream, &raw_val);
+	if (new_dstream)
+		val_len = apfs_build_dstream_xattr_val(new_dstream, &raw_val);
 	else
 		val_len = apfs_build_inline_xattr_val(value, size, &raw_val);
 	if (val_len < 0) {
@@ -789,20 +812,15 @@ int apfs_xattr_set(struct inode *inode, const char *name, const void *value,
 		goto done;
 	}
 
+	ret = apfs_xattr_dstream_cleanup(ret, old_dstream);
+
 done:
-	kfree(valid_dstream);
-	if (bad_dstream) {
-		cleanup_err = apfs_truncate(bad_dstream, 0);
-		if (cleanup_err) {
-			ret = cleanup_err;
-			apfs_err(sb, "truncation failed for dstream 0x%llx", bad_dstream->ds_id);
-		}
-		kfree(bad_dstream);
-	}
 	kfree(raw_val);
 	kfree(raw_key);
 	apfs_free_query(query);
-	return ret;
+	if (ret == 0)
+		return 0;
+	return apfs_xattr_dstream_cleanup(ret, new_dstream);
 }
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 12, 0)
