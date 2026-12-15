@@ -652,6 +652,7 @@ static int apfs_flush_free_queue(struct super_block *sb, unsigned int qid)
 		}
 	}
 
+	err = 0;
 fail:
 	apfs_node_free(fq_root);
 	return err;
