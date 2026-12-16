@@ -1423,6 +1423,10 @@ static int apfs_main_free(struct super_block *sb, u64 bno)
 	cib_idx = chunk_idx;
 	chunk_idx = do_div(cib_idx, sm->sm_chunks_per_cib);
 
+	if (cib_idx >= sm->sm_cib_count) {
+		apfs_err(sb, "attempting to read out-of-bounds cib 0x%llx", cib_idx);
+		return -EFSCORRUPTED;
+	}
 	cib_bno = apfs_spaceman_read_cib_addr(sb, cib_idx);
 	cib_bh = apfs_sb_bread(sb, cib_bno);
 	if (!cib_bh) {
