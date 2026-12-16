@@ -176,8 +176,10 @@ static int apfs_compress_file_read_block(struct apfs_compress_file_data *fd, lof
 			apfs_err(sb, "failed to read resource data header");
 			return res;
 		}
-		if (block >= le32_to_cpu(cd.num))
-			return 0;
+		if (block >= le32_to_cpu(cd.num)) {
+			apfs_err(sb, "attempted out-of-bounds read of compressed block");
+			return -EFSCORRUPTED;
+		}
 
 		blk_off = doffs + sizeof(cd) + sizeof(blk) * block;
 		res = apfs_compressed_data_read(comp_data, &blk, sizeof(blk), blk_off);
