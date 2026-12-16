@@ -715,7 +715,6 @@ static int apfs_xattr_dstream_cleanup(int err, struct apfs_dstream_info *dstream
 		else
 			err = trunc_err;
 	}
-	kfree(dstream);
 	return err;
 }
 
@@ -816,14 +815,15 @@ int apfs_xattr_set(struct inode *inode, const char *name, const void *value,
 	}
 
 	ret = apfs_xattr_dstream_cleanup(ret, old_dstream);
-
 done:
+	kfree(old_dstream);
 	kfree(raw_val);
 	kfree(raw_key);
 	apfs_free_query(query);
-	if (ret == 0)
-		return 0;
-	return apfs_xattr_dstream_cleanup(ret, new_dstream);
+	if (ret != 0)
+		ret = apfs_xattr_dstream_cleanup(ret, new_dstream);
+	kfree(new_dstream);
+	return ret;
 }
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 12, 0)
