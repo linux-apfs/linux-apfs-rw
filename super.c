@@ -334,7 +334,7 @@ static int apfs_read_main_super(struct super_block *sb)
 	}
 	desc_blocks = le32_to_cpu(msb_raw->nx_xp_desc_blocks);
 	if (desc_blocks > 10000) { /* Arbitrary loop limit, is it enough? */
-		apfs_err(sb, "too many checkpoint descriptors?");
+		apfs_err(sb, "too many checkpoint descriptors? Please report this.");
 		err = -EFSCORRUPTED;
 		goto out;
 	}

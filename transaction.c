@@ -308,6 +308,14 @@ int apfs_read_ephemeral_objects(struct super_block *sb)
 		apfs_err(sb, "the checkpoint descriptor area seems empty");
 		return -EFSCORRUPTED;
 	}
+	/*
+	 * Some arbitrary loop limit. I don't think we should see so many free
+	 * queue nodes in normal operation, but I can't be completely sure...
+	 */
+	if (desc_len > 10000) {
+		apfs_err(sb, "too many ephemeral objects? Please report this.");
+		return -EFSCORRUPTED;
+	}
 
 	if (nxi->nx_eph_list) {
 		apfs_alert(sb, "attempt to reread ephemeral object list");
