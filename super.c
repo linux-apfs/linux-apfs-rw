@@ -1685,7 +1685,7 @@ static int apfs_fill_super(struct super_block *sb, void *data, int silent)
 	sb->s_op = &apfs_sops;
 	sb->s_xattr = apfs_xattr_handlers;
 	/* TODO: are the offset checks in setattr and write_begin needed? */
-	sb->s_maxbytes = min(APFS_MAX_FILE_SIZE, MAX_LFS_FILESIZE);
+	sb->s_maxbytes = min_t(loff_t, APFS_MAX_FILE_SIZE, MAX_LFS_FILESIZE);
 	sb->s_time_gran = 1; /* Nanosecond granularity */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0)
 	/*
