@@ -27,10 +27,175 @@ static struct page *grab_cache_page_write_begin(struct address_space *mapping, p
 }
 #endif
 
+static void apfs_zero_page_range(struct page *page, unsigned int off,
+				 unsigned int len)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+	void *kaddr = kmap_local_page(page);
+
+	memset((u8 *)kaddr + off, 0, len);
+	kunmap_local(kaddr);
+#else
+	void *kaddr = kmap_atomic(page);
+
+	memset((u8 *)kaddr + off, 0, len);
+	kunmap_atomic(kaddr);
+#endif
+}
+
+static void apfs_copy_to_page_range(struct page *page, unsigned int off,
+				    const void *src, unsigned int len)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+	void *kaddr = kmap_local_page(page);
+
+	memcpy((u8 *)kaddr + off, src, len);
+	kunmap_local(kaddr);
+#else
+	void *kaddr = kmap_atomic(page);
+
+	memcpy((u8 *)kaddr + off, src, len);
+	kunmap_atomic(kaddr);
+#endif
+}
+
+/*
+ * Populate and decrypt a single block inside a locked page-cache page on an
+ * encrypted volume. Copies raw ciphertext from the block-device buffer into
+ * the private page-cache page before decrypting so shared block-device buffer
+ * heads are never mutated; scrubs the target range if decryption fails.
+ */
+static int __apfs_read_encrypted_block(struct inode *inode,
+				       struct page *page,
+				       unsigned int page_off,
+				       sector_t dsblock,
+				       bool locked)
+{
+	struct super_block *sb = inode->i_sb;
+	struct apfs_sb_info *sbi = APFS_SB(sb);
+	struct apfs_nxsb_info *nxi = APFS_NXI(sb);
+	struct apfs_dstream_info *dstream = &APFS_I(inode)->i_dstream;
+	unsigned int blocksize = sb->s_blocksize;
+	unsigned int blkbits = sb->s_blocksize_bits;
+	u64 ds_blocks = dstream->ds_size ?
+		((dstream->ds_size - 1) >> blkbits) + 1 : 0;
+	struct buffer_head *bh;
+	u64 bno = 0, crypto_blk = 0;
+	int err;
+
+	if (dsblock >= ds_blocks) {
+		apfs_zero_page_range(page, page_off, blocksize);
+		return 0;
+	}
+
+	if (!locked)
+		down_read(&nxi->nx_big_sem);
+	err = apfs_logic_to_phys_bno_crypto(dstream, dsblock, &bno,
+					    &crypto_blk);
+	if (!locked)
+		up_read(&nxi->nx_big_sem);
+	if (err)
+		return err;
+
+	if (bno == 0) {
+		apfs_zero_page_range(page, page_off, blocksize);
+		return 0;
+	}
+
+	bh = apfs_sb_bread(sb, bno);
+	if (!bh)
+		return -EIO;
+
+	apfs_copy_to_page_range(page, page_off, bh->b_data, blocksize);
+	brelse(bh);
+
+	if (crypto_blk != 0) {
+		u64 base_tweak = crypto_blk << (blkbits - APFS_CRYPTO_SECTOR_SHIFT);
+
+		err = apfs_decrypt_page_range(&sbi->s_crypto, page, page_off,
+					      blocksize, base_tweak);
+		if (err) {
+			apfs_zero_page_range(page, page_off, blocksize);
+			return err;
+		}
+	}
+
+	if (((u64)(dsblock + 1) << blkbits) > dstream->ds_size) {
+		unsigned int valid = dstream->ds_size - ((u64)dsblock << blkbits);
+
+		if (valid < blocksize)
+			apfs_zero_page_range(page, page_off + valid, blocksize - valid);
+	}
+
+	return 0;
+}
+
+/*
+ * Populate and decrypt a single locked page-cache page on an encrypted volume.
+ * Copies raw ciphertext from block-device buffers into the private page-cache
+ * page before decrypting so shared block-device buffer heads are never mutated
+ * and no caller can observe ciphertext prior to folio/page unlock.
+ */
+static int __apfs_read_encrypted_page_blocks(struct inode *inode,
+					     struct page *page,
+					     pgoff_t page_index,
+					     bool locked)
+{
+	struct super_block *sb = inode->i_sb;
+	unsigned int blocksize = sb->s_blocksize;
+	unsigned int blkbits = sb->s_blocksize_bits;
+	sector_t base_blk = (sector_t)page_index << (PAGE_SHIFT - blkbits);
+	unsigned int off;
+	int err;
+
+	for (off = 0; off < PAGE_SIZE; off += blocksize) {
+		err = __apfs_read_encrypted_block(inode, page, off,
+						  base_blk + (off >> blkbits),
+						  locked);
+		if (err)
+			return err;
+	}
+
+	flush_dcache_page(page);
+	return 0;
+}
+
+static int apfs_read_encrypted_page_blocks(struct inode *inode,
+					   struct page *page,
+					   pgoff_t page_index)
+{
+	return __apfs_read_encrypted_page_blocks(inode, page, page_index, false);
+}
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0) || RHEL_VERSION_GE(9, 3)
+
+static int apfs_read_encrypted_folio(struct inode *inode, struct folio *folio)
+{
+	unsigned int nr = folio_nr_pages(folio);
+	pgoff_t base_index = folio->index;
+	unsigned int i;
+	int err = 0;
+
+	for (i = 0; i < nr; i++) {
+		err = apfs_read_encrypted_page_blocks(inode, folio_page(folio, i),
+						      base_index + i);
+		if (err)
+			break;
+	}
+
+	if (!err)
+		folio_mark_uptodate(folio);
+	folio_unlock(folio);
+	return err;
+}
 
 static int apfs_read_folio(struct file *file, struct folio *folio)
 {
+	struct inode *inode = folio->mapping->host;
+
+	if (APFS_SB(inode->i_sb)->s_crypto.enabled)
+		return apfs_read_encrypted_folio(inode, folio);
+
 	return mpage_read_folio(folio, apfs_get_block);
 }
 
@@ -38,6 +203,17 @@ static int apfs_read_folio(struct file *file, struct folio *folio)
 
 static int apfs_readpage(struct file *file, struct page *page)
 {
+	struct inode *inode = page->mapping->host;
+
+	if (APFS_SB(inode->i_sb)->s_crypto.enabled) {
+		int err = apfs_read_encrypted_page_blocks(inode, page, page->index);
+
+		if (!err)
+			SetPageUptodate(page);
+		unlock_page(page);
+		return err;
+	}
+
 	return mpage_readpage(page, apfs_get_block);
 }
 
@@ -47,7 +223,52 @@ static int apfs_readpage(struct file *file, struct page *page)
 
 static void apfs_readahead(struct readahead_control *rac)
 {
-	mpage_readahead(rac, apfs_get_block);
+	struct inode *inode = rac->mapping->host;
+	struct super_block *sb = inode->i_sb;
+
+	if (!APFS_SB(sb)->s_crypto.enabled) {
+		mpage_readahead(rac, apfs_get_block);
+		return;
+	}
+
+	{
+		struct apfs_nxsb_info *nxi = APFS_NXI(sb);
+		struct apfs_dstream_info *dstream = &APFS_I(inode)->i_dstream;
+		unsigned int blk_shift = PAGE_SHIFT - sb->s_blocksize_bits;
+		sector_t start_blk = (sector_t)readahead_index(rac) << blk_shift;
+		sector_t end_blk = start_blk + ((sector_t)readahead_count(rac) << blk_shift);
+
+		down_read(&nxi->nx_big_sem);
+		apfs_dstream_preread_range(dstream, start_blk, end_blk);
+		up_read(&nxi->nx_big_sem);
+	}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0) || RHEL_VERSION_GE(9, 3)
+	{
+		struct folio *folio;
+
+		while ((folio = readahead_folio(rac)) != NULL) {
+			if (apfs_read_encrypted_folio(inode, folio))
+				break;
+		}
+	}
+#else
+	{
+		struct page *page;
+
+		while ((page = readahead_page(rac)) != NULL) {
+			int err = apfs_read_encrypted_page_blocks(inode, page,
+								  page->index);
+
+			if (!err)
+				SetPageUptodate(page);
+			unlock_page(page);
+			put_page(page);
+			if (err)
+				break;
+		}
+	}
+#endif
 }
 
 #else /* LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0) */
@@ -55,6 +276,10 @@ static void apfs_readahead(struct readahead_control *rac)
 static int apfs_readpages(struct file *file, struct address_space *mapping,
 			  struct list_head *pages, unsigned int nr_pages)
 {
+	if (APFS_SB(mapping->host->i_sb)->s_crypto.enabled)
+		return read_cache_pages(mapping, pages,
+					(filler_t *)apfs_readpage, file);
+
 	return mpage_readpages(mapping, pages, nr_pages, apfs_get_block);
 }
 
@@ -347,7 +572,7 @@ int apfs_crypto_adj_refcnt(struct super_block *sb, u64 crypto_id, int delta)
 	char *raw;
 	int ret;
 
-	if (!crypto_id)
+	if (!crypto_id || apfs_vol_is_onekey(sb))
 		return 0;
 
 	query = apfs_alloc_query(sbi->s_cat_root, NULL /* parent */);
@@ -519,7 +744,7 @@ int __apfs_write_begin(struct file *file, struct address_space *mapping, loff_t 
 		return err;
 	}
 
-	if (apfs_vol_is_encrypted(sb)) {
+	if (apfs_vol_is_encrypted(sb) && !apfs_vol_is_onekey(sb)) {
 		err = apfs_create_crypto_rec(inode);
 		if (err) {
 			apfs_err(sb, "crypto creation failed for ino 0x%llx", apfs_ino(inode));
@@ -566,6 +791,22 @@ int __apfs_write_begin(struct file *file, struct address_space *mapping, loff_t 
 		if (to > block_start && from < block_end) {
 			if (buffer_trans(bh))
 				continue;
+			if (APFS_SB(sb)->s_crypto.enabled) {
+				if (!buffer_uptodate(bh)) {
+					err = __apfs_read_encrypted_block(inode, page,
+									  block_start,
+									  iblock, true);
+					if (err) {
+						apfs_err(sb, "failed to read encrypted block for ino 0x%llx",
+							 apfs_ino(inode));
+						goto out_put_page;
+					}
+					flush_dcache_page(page);
+					set_buffer_uptodate(bh);
+				}
+				clear_buffer_mapped(bh);
+				continue;
+			}
 			if (!buffer_mapped(bh)) {
 				err = __apfs_get_block(dstream, iblock, bh,
 						       false /* create */);
@@ -575,14 +816,18 @@ int __apfs_write_begin(struct file *file, struct address_space *mapping, loff_t 
 				}
 			}
 			if (buffer_mapped(bh) && !buffer_uptodate(bh)) {
-				get_bh(bh);
 				lock_buffer(bh);
-				apfs_submit_bh(REQ_OP_READ, 0, bh);
-				wait_on_buffer(bh);
-				if (!buffer_uptodate(bh)) {
-					apfs_err(sb, "failed to read block for ino 0x%llx", apfs_ino(inode));
-					err = -EIO;
-					goto out_put_page;
+				if (buffer_uptodate(bh)) {
+					unlock_buffer(bh);
+				} else {
+					get_bh(bh);
+					apfs_submit_bh(REQ_OP_READ, 0, bh);
+					wait_on_buffer(bh);
+					if (!buffer_uptodate(bh)) {
+						apfs_err(sb, "failed to read block for ino 0x%llx", apfs_ino(inode));
+						err = -EIO;
+						goto out_put_page;
+					}
 				}
 			}
 			clear_buffer_mapped(bh);
@@ -1431,7 +1676,9 @@ static int apfs_create_dstream_xfield(struct inode *inode,
 
 	dstream_raw.size = cpu_to_le64(inode->i_size);
 	dstream_raw.alloced_size = cpu_to_le64(apfs_alloced_size(dstream));
-	if (apfs_vol_is_encrypted(inode->i_sb))
+	if (apfs_vol_is_onekey(inode->i_sb))
+		dstream_raw.default_crypto_id = cpu_to_le64(APFS_CRYPTO_SW_ID);
+	else if (apfs_vol_is_encrypted(inode->i_sb))
 		dstream_raw.default_crypto_id = cpu_to_le64(dstream->ds_id);
 
 	/* TODO: can we assume that all inode records have an xfield blob? */
@@ -1950,7 +2197,7 @@ void apfs_evict_inode(struct inode *inode)
 	struct apfs_inode_info *ai = APFS_I(inode);
 	int err;
 
-	if (is_bad_inode(inode) || inode->i_nlink || ai->i_cleaned)
+	if (sb_rdonly(sb) || is_bad_inode(inode) || inode->i_nlink || ai->i_cleaned)
 		goto out;
 
 	if (!ai->i_has_dstream || ai->i_dstream.ds_size == 0) {
@@ -1981,10 +2228,8 @@ void apfs_orphan_cleanup_work(struct work_struct *work)
 	priv = sbi->s_private_dir;
 	sb = priv->i_sb;
 
-	if (sb->s_flags & SB_RDONLY) {
-		apfs_alert(sb, "attempt to flush orphans in read-only mount");
+	if (sb_rdonly(sb))
 		return;
-	}
 
 	err = apfs_clean_orphans(sb);
 	if (err)
@@ -2201,6 +2446,10 @@ int apfs_setattr(CONST_7_4 struct mnt_idmap *idmap,
 	bool shrinking = false;
 	int err;
 
+	if (resizing && (APFS_I(inode)->i_bsd_flags & APFS_INOBSD_COMPRESSED)) {
+		apfs_warn(sb, "resizing compressed files is not supported");
+		return -EOPNOTSUPP;
+	}
 	if (resizing && iattr->ia_size > APFS_MAX_FILE_SIZE)
 		return -EFBIG;
 	if (resizing && iattr->ia_size < inode->i_size)
@@ -2284,6 +2533,17 @@ fail:
 	return err;
 }
 
+static bool apfs_inode_owner_or_capable(struct inode *inode)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 12, 0)
+	return inode_owner_or_capable(inode);
+#elif LINUX_VERSION_CODE < KERNEL_VERSION(6, 3, 0) && !RHEL_VERSION_GE(9, 6)
+	return inode_owner_or_capable(&init_user_ns, inode);
+#else
+	return inode_owner_or_capable(&nop_mnt_idmap, inode);
+#endif
+}
+
 static int apfs_ioc_set_dflt_pfk(struct file *file, void __user *user_pfk)
 {
 	struct inode *inode = file_inode(file);
@@ -2293,30 +2553,60 @@ static int apfs_ioc_set_dflt_pfk(struct file *file, void __user *user_pfk)
 	struct apfs_wrapped_crypto_state pfk_hdr;
 	struct apfs_crypto_state_val *pfk;
 	unsigned int key_len;
+	int err;
 
-	if (__copy_from_user(&pfk_hdr, user_pfk, sizeof(pfk_hdr)))
-		return -EFAULT;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (apfs_vol_is_onekey(sb))
+		return -EOPNOTSUPP;
+	if (sb_rdonly(sb) || sbi->s_crypto.enabled || apfs_vol_is_encrypted(sb))
+		return -EROFS;
+
+	err = mnt_want_write_file(file);
+	if (err)
+		return err;
+
+	if (copy_from_user(&pfk_hdr, user_pfk, sizeof(pfk_hdr))) {
+		err = -EFAULT;
+		goto out_drop;
+	}
 	key_len = le16_to_cpu(pfk_hdr.key_len);
-	if (key_len > MAX_PFK_LEN)
-		return -EFBIG;
+	if (key_len > MAX_PFK_LEN) {
+		err = -EFBIG;
+		goto out_drop;
+	}
 	pfk = kmalloc(sizeof(*pfk) + key_len, GFP_KERNEL);
-	if (!pfk)
-		return -ENOMEM;
-	if (__copy_from_user(&pfk->state, user_pfk, sizeof(pfk_hdr) + key_len)) {
-		kfree(pfk);
-		return -EFAULT;
+	if (!pfk) {
+		err = -ENOMEM;
+		goto out_drop;
 	}
 	pfk->refcnt = cpu_to_le32(1);
+	memcpy(&pfk->state, &pfk_hdr, sizeof(pfk_hdr));
+	if (key_len && copy_from_user(pfk->state.persistent_key,
+				      (const char __user *)user_pfk + sizeof(pfk_hdr),
+				      key_len)) {
+		kfree(pfk);
+		err = -EFAULT;
+		goto out_drop;
+	}
 
 	down_write(&nxi->nx_big_sem);
+	if (sb_rdonly(sb)) {
+		up_write(&nxi->nx_big_sem);
+		kfree(pfk);
+		err = -EROFS;
+		goto out_drop;
+	}
 
-	if (sbi->s_dflt_pfk)
-		kfree(sbi->s_dflt_pfk);
+	kfree(sbi->s_dflt_pfk);
 	sbi->s_dflt_pfk = pfk;
 
 	up_write(&nxi->nx_big_sem);
+	err = 0;
 
-	return 0;
+out_drop:
+	mnt_drop_write_file(file);
+	return err;
 }
 
 static int apfs_ioc_set_dir_class(struct file *file, u32 __user *user_class)
@@ -2327,22 +2617,30 @@ static int apfs_ioc_set_dir_class(struct file *file, u32 __user *user_class)
 	u32 class;
 	int err;
 
+	if (!apfs_inode_owner_or_capable(inode))
+		return -EPERM;
+	if (apfs_vol_is_onekey(sb))
+		return -EOPNOTSUPP;
+
 	if (get_user(class, user_class))
 		return -EFAULT;
 
-	ai->i_key_class = class;
-
-	err = apfs_transaction_start(sb, APFS_TRANS_REG);
+	err = mnt_want_write_file(file);
 	if (err)
 		return err;
+
+	inode_lock(inode);
+	err = apfs_transaction_start(sb, APFS_TRANS_REG);
+	if (err)
+		goto out_unlock;
+	ai->i_key_class = class;
 	apfs_inode_join_transaction(sb, inode);
 	err = apfs_transaction_commit(sb);
 	if (err)
-		goto fail;
-	return 0;
-
-fail:
-	apfs_transaction_abort(sb);
+		apfs_transaction_abort(sb);
+out_unlock:
+	inode_unlock(inode);
+	mnt_drop_write_file(file);
 	return err;
 }
 
@@ -2357,24 +2655,45 @@ static int apfs_ioc_set_pfk(struct file *file, void __user *user_pfk)
 	unsigned int key_len, key_class;
 	int err;
 
-	if (__copy_from_user(&pfk_hdr, user_pfk, sizeof(pfk_hdr)))
-		return -EFAULT;
+	if (!apfs_inode_owner_or_capable(inode))
+		return -EPERM;
+	if (apfs_vol_is_onekey(sb))
+		return -EOPNOTSUPP;
+
+	err = mnt_want_write_file(file);
+	if (err)
+		return err;
+
+	if (copy_from_user(&pfk_hdr, user_pfk, sizeof(pfk_hdr))) {
+		err = -EFAULT;
+		goto out_drop;
+	}
 	key_len = le16_to_cpu(pfk_hdr.key_len);
-	if (key_len > MAX_PFK_LEN)
-		return -EFBIG;
+	if (key_len > MAX_PFK_LEN) {
+		err = -EFBIG;
+		goto out_drop;
+	}
 	pfk = kmalloc(sizeof(*pfk) + key_len, GFP_KERNEL);
-	if (!pfk)
-		return -ENOMEM;
-	if (__copy_from_user(&pfk->state, user_pfk, sizeof(pfk_hdr) + key_len)) {
-		kfree(pfk);
-		return -EFAULT;
+	if (!pfk) {
+		err = -ENOMEM;
+		goto out_drop;
 	}
 	pfk->refcnt = cpu_to_le32(1);
+	memcpy(&pfk->state, &pfk_hdr, sizeof(pfk_hdr));
+	if (key_len && copy_from_user(pfk->state.persistent_key,
+				      (const char __user *)user_pfk + sizeof(pfk_hdr),
+				      key_len)) {
+		kfree(pfk);
+		err = -EFAULT;
+		goto out_drop;
+	}
 
+	inode_lock(inode);
 	err = apfs_transaction_start(sb, APFS_TRANS_REG);
 	if (err) {
+		inode_unlock(inode);
 		kfree(pfk);
-		return err;
+		goto out_drop;
 	}
 
 	err = apfs_crypto_set_key(sb, dstream->ds_id, pfk);
@@ -2390,12 +2709,17 @@ static int apfs_ioc_set_pfk(struct file *file, void __user *user_pfk)
 	err = apfs_transaction_commit(sb);
 	if (err)
 		goto fail;
+	inode_unlock(inode);
 	kfree(pfk);
+	mnt_drop_write_file(file);
 	return 0;
 
 fail:
 	apfs_transaction_abort(sb);
+	inode_unlock(inode);
 	kfree(pfk);
+out_drop:
+	mnt_drop_write_file(file);
 	return err;
 }
 
@@ -2422,7 +2746,7 @@ static int apfs_ioc_get_pfk(struct file *file, void __user *user_pfk)
 	struct apfs_dstream_info *dstream = &APFS_I(inode)->i_dstream;
 	int err;
 
-	if (__copy_from_user(&pfk_hdr, user_pfk, sizeof(pfk_hdr)))
+	if (copy_from_user(&pfk_hdr, user_pfk, sizeof(pfk_hdr)))
 		return -EFAULT;
 	max_len = le16_to_cpu(pfk_hdr.key_len);
 	if (max_len > MAX_PFK_LEN)
@@ -2440,7 +2764,11 @@ static int apfs_ioc_get_pfk(struct file *file, void __user *user_pfk)
 	up_read(&nxi->nx_big_sem);
 
 	key_len = le16_to_cpu(pfk->state.key_len);
-	if (__copy_to_user(user_pfk, &pfk->state, sizeof(pfk_hdr) + key_len)) {
+	if (key_len > max_len) {
+		kfree(pfk);
+		return -EFSCORRUPTED;
+	}
+	if (copy_to_user(user_pfk, &pfk->state, sizeof(pfk_hdr) + key_len)) {
 		kfree(pfk);
 		return -EFAULT;
 	}

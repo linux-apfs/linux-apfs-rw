@@ -64,10 +64,11 @@ static int apfs_child_from_query(struct apfs_query *query, u64 *child)
  * @omap:	the object map
  * @oid:	object id to look up
  * @bno:	on return, the block number for the oid
+ * @flags:	optional return parameter for the omap value flags
  *
  * Returns 0 on success, or -1 if this mapping is not cached.
  */
-static int apfs_omap_cache_lookup(struct apfs_omap *omap, u64 oid, u64 *bno)
+static int apfs_omap_cache_lookup(struct apfs_omap *omap, u64 oid, u64 *bno, u32 *flags)
 {
 	struct apfs_omap_cache *cache = &omap->omap_cache;
 	struct apfs_omap_rec *record = NULL;
@@ -87,6 +88,8 @@ static int apfs_omap_cache_lookup(struct apfs_omap *omap, u64 oid, u64 *bno)
 	spin_lock(&cache->lock);
 	if (record->oid == oid) {
 		*bno = record->bno;
+		if (flags)
+			*flags = record->flags;
 		ret = 0;
 	}
 	spin_unlock(&cache->lock);
@@ -99,8 +102,9 @@ static int apfs_omap_cache_lookup(struct apfs_omap *omap, u64 oid, u64 *bno)
  * @omap:	the object map
  * @oid:	object id of the record
  * @bno:	block number for the oid
+ * @flags:	omap value flags for the oid
  */
-static void apfs_omap_cache_save(struct apfs_omap *omap, u64 oid, u64 bno)
+static void apfs_omap_cache_save(struct apfs_omap *omap, u64 oid, u64 bno, u32 flags)
 {
 	struct apfs_omap_cache *cache = &omap->omap_cache;
 	struct apfs_omap_rec *record = NULL;
@@ -115,6 +119,7 @@ static void apfs_omap_cache_save(struct apfs_omap *omap, u64 oid, u64 bno)
 	spin_lock(&cache->lock);
 	record->oid = oid;
 	record->bno = bno;
+	record->flags = flags;
 	spin_unlock(&cache->lock);
 }
 
@@ -139,6 +144,7 @@ static void apfs_omap_cache_delete(struct apfs_omap *omap, u64 oid)
 	if (record->oid == oid) {
 		record->oid = 0;
 		record->bno = 0;
+		record->flags = 0;
 	}
 	spin_unlock(&cache->lock);
 }
@@ -176,12 +182,13 @@ static inline bool apfs_xid_in_snapshot(struct apfs_omap *omap, u64 xid)
  * @id:		id of the node
  * @xid:	transaction id
  * @block:	on return, the found block number
+ * @flags:	optional return parameter for the omap value flags
  * @write:	get write access to the object?
  *
  * Searches @omap for the most recent matching object with a transaction id
  * below @xid. Returns 0 on success or a negative error code in case of failure.
  */
-static int apfs_omap_lookup_block_with_xid(struct super_block *sb, struct apfs_omap *omap, u64 id, u64 xid, u64 *block, bool write)
+static int apfs_omap_lookup_block_with_xid(struct super_block *sb, struct apfs_omap *omap, u64 id, u64 xid, u64 *block, u32 *flags, bool write)
 {
 	struct apfs_nxsb_info *nxi = APFS_NXI(sb);
 	struct apfs_query *query;
@@ -189,7 +196,7 @@ static int apfs_omap_lookup_block_with_xid(struct super_block *sb, struct apfs_o
 	int ret = 0;
 
 	if (!write) {
-		if (!apfs_omap_cache_lookup(omap, id, block))
+		if (!apfs_omap_cache_lookup(omap, id, block, flags))
 			return 0;
 	}
 
@@ -213,6 +220,8 @@ static int apfs_omap_lookup_block_with_xid(struct super_block *sb, struct apfs_o
 		goto fail;
 	}
 	*block = map.bno;
+	if (flags)
+		*flags = map.flags;
 
 	if (write) {
 		struct apfs_omap_key key;
@@ -222,7 +231,10 @@ static int apfs_omap_lookup_block_with_xid(struct super_block *sb, struct apfs_o
 
 		preserve = apfs_xid_in_snapshot(omap, map.xid);
 
-		new_bh = apfs_read_object_block(sb, *block, write, preserve);
+		if (map.flags & APFS_OMAP_VAL_ENCRYPTED)
+			new_bh = apfs_read_encrypted_object_block(sb, *block, preserve);
+		else
+			new_bh = apfs_read_object_block(sb, *block, write, preserve);
 		if (IS_ERR(new_bh)) {
 			apfs_err(sb, "CoW failed for oid 0x%llx, xid 0x%llx", id, xid);
 			ret = PTR_ERR(new_bh);
@@ -246,11 +258,27 @@ static int apfs_omap_lookup_block_with_xid(struct super_block *sb, struct apfs_o
 		brelse(new_bh);
 	}
 
-	apfs_omap_cache_save(omap, id, *block);
+	apfs_omap_cache_save(omap, id, *block, map.flags);
 
 fail:
 	apfs_free_query(query);
 	return ret;
+}
+
+/**
+ * apfs_omap_lookup_block_flags - Find block number and omap flags for a virtual object
+ * @sb:		filesystem superblock
+ * @omap:	object map to be searched
+ * @id:		id of the node
+ * @block:	on return, the found block number
+ * @flags:	optional return parameter for the omap value flags
+ * @write:	get write access to the object?
+ *
+ * Returns 0 on success or a negative error code in case of failure.
+ */
+int apfs_omap_lookup_block_flags(struct super_block *sb, struct apfs_omap *omap, u64 id, u64 *block, u32 *flags, bool write)
+{
+	return apfs_omap_lookup_block_with_xid(sb, omap, id, apfs_mounted_xid(sb), block, flags, write);
 }
 
 /**
@@ -265,7 +293,7 @@ fail:
  */
 int apfs_omap_lookup_block(struct super_block *sb, struct apfs_omap *omap, u64 id, u64 *block, bool write)
 {
-	return apfs_omap_lookup_block_with_xid(sb, omap, id, apfs_mounted_xid(sb), block, write);
+	return apfs_omap_lookup_block_with_xid(sb, omap, id, apfs_mounted_xid(sb), block, NULL, write);
 }
 
 /**
@@ -280,7 +308,7 @@ int apfs_omap_lookup_block(struct super_block *sb, struct apfs_omap *omap, u64 i
  */
 int apfs_omap_lookup_newest_block(struct super_block *sb, struct apfs_omap *omap, u64 id, u64 *block, bool write)
 {
-	return apfs_omap_lookup_block_with_xid(sb, omap, id, -1, block, write);
+	return apfs_omap_lookup_block_with_xid(sb, omap, id, -1, block, NULL, write);
 }
 
 /**
@@ -299,6 +327,7 @@ int apfs_create_omap_rec(struct super_block *sb, u64 oid, u64 bno)
 	struct apfs_query *query;
 	struct apfs_omap_key raw_key;
 	struct apfs_omap_val raw_val;
+	u32 omap_flags = sbi->s_crypto.enabled ? APFS_OMAP_VAL_ENCRYPTED : 0;
 	int ret;
 
 	query = apfs_alloc_query(omap->omap_root, NULL /* parent */);
@@ -315,7 +344,7 @@ int apfs_create_omap_rec(struct super_block *sb, u64 oid, u64 bno)
 
 	raw_key.ok_oid = cpu_to_le64(oid);
 	raw_key.ok_xid = cpu_to_le64(nxi->nx_xid);
-	raw_val.ov_flags = 0;
+	raw_val.ov_flags = cpu_to_le32(omap_flags);
 	raw_val.ov_size = cpu_to_le32(sb->s_blocksize);
 	raw_val.ov_paddr = cpu_to_le64(bno);
 
@@ -326,7 +355,7 @@ int apfs_create_omap_rec(struct super_block *sb, u64 oid, u64 bno)
 		goto fail;
 	}
 
-	apfs_omap_cache_save(omap, oid, bno);
+	apfs_omap_cache_save(omap, oid, bno, omap_flags);
 
 fail:
 	apfs_free_query(query);
@@ -622,7 +651,7 @@ int apfs_query_join_transaction(struct apfs_query *query)
 		return 0;
 	}
 
-	if (buffer_trans(node->object.o_bh)) /* Already in the transaction */
+	if (node->object.o_bh && buffer_trans(node->object.o_bh)) /* Already in the transaction */
 		return 0;
 	/* Root nodes should join the transaction before the query is created */
 	ASSERT(!apfs_node_is_root(node));

@@ -4,6 +4,7 @@
  */
 
 #include <linux/buffer_head.h>
+#include <linux/string.h>
 #include <linux/xattr.h>
 #include <linux/blk_types.h>
 #include "apfs.h"
@@ -557,7 +558,9 @@ static int apfs_build_dstream_xattr_val(struct apfs_dstream_info *dstream, struc
 	dstream_raw->xattr_obj_id = cpu_to_le64(dstream->ds_id);
 	dstream_raw->dstream.size = cpu_to_le64(dstream->ds_size);
 	dstream_raw->dstream.alloced_size = cpu_to_le64(apfs_alloced_size(dstream));
-	if (apfs_vol_is_encrypted(dstream->ds_sb))
+	if (apfs_vol_is_onekey(dstream->ds_sb))
+		dstream_raw->dstream.default_crypto_id = cpu_to_le64(APFS_CRYPTO_SW_ID);
+	else if (apfs_vol_is_encrypted(dstream->ds_sb))
 		dstream_raw->dstream.default_crypto_id = cpu_to_le64(dstream->ds_id);
 
 	*val_p = val;
@@ -642,9 +645,24 @@ static struct apfs_dstream_info *apfs_create_xattr_dstream(struct super_block *s
 
 		off = i << sb->s_blocksize_bits;
 		tocopy = min(sb->s_blocksize, (unsigned long)(size - off));
+		lock_buffer(bh);
 		memcpy(bh->b_data, value + off, tocopy);
 		if (tocopy < sb->s_blocksize)
 			memset(bh->b_data + tocopy, 0, sb->s_blocksize - tocopy);
+		if (APFS_SB(sb)->s_crypto.enabled) {
+			u64 base_tweak = bno << (sb->s_blocksize_bits - APFS_CRYPTO_SECTOR_SHIFT);
+
+			err = apfs_encrypt_buf(&APFS_SB(sb)->s_crypto, bh->b_data,
+					       sb->s_blocksize, base_tweak);
+			if (err) {
+				clear_buffer_uptodate(bh);
+				memzero_explicit(bh->b_data, sb->s_blocksize);
+				unlock_buffer(bh);
+				brelse(bh);
+				goto fail;
+			}
+		}
+		unlock_buffer(bh);
 		brelse(bh);
 
 		dstream->ds_size += tocopy;

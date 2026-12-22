@@ -567,24 +567,29 @@ fail:
 
 /**
  * apfs_free_queue_oldest_xid - Find the oldest xid among the free queue records
- * @root: free queue root node
+ * @root:	free queue root node
+ * @xid:	on return, the oldest xid (or 0 if the free queue is empty)
+ *
+ * Returns 0 on success or a negative error code in case of corruption.
  */
-static u64 apfs_free_queue_oldest_xid(struct apfs_node *root)
+static int apfs_free_queue_oldest_xid(struct apfs_node *root, u64 *xid)
 {
 	struct apfs_spaceman_free_queue_key *key;
 	char *raw = root->object.data;
 	int len, off;
 
-	if (root->records == 0)
-		return 0;
-	len = apfs_node_locate_key(root, 0, &off);
-	if (len != sizeof(*key)) {
-		/* TODO: abort transaction */
-		apfs_err(root->object.sb, "bad key length (%d)", len);
+	if (root->records == 0) {
+		*xid = 0;
 		return 0;
 	}
+	len = apfs_node_locate_key(root, 0, &off);
+	if (len != sizeof(*key)) {
+		apfs_err(root->object.sb, "bad key length (%d)", len);
+		return -EFSCORRUPTED;
+	}
 	key = (struct apfs_spaceman_free_queue_key *)(raw + off);
-	return le64_to_cpu(key->sfqk_xid);
+	*xid = le64_to_cpu(key->sfqk_xid);
+	return 0;
 }
 
 /**
@@ -638,7 +643,9 @@ static int apfs_flush_free_queue(struct super_block *sb, unsigned int qid)
 				le64_add_cpu(&fq->sfq_count, -count);
 			}
 		}
-		oldest = apfs_free_queue_oldest_xid(fq_root);
+		err = apfs_free_queue_oldest_xid(fq_root, &oldest);
+		if (err)
+			goto fail;
 		fq->sfq_oldest_xid = cpu_to_le64(oldest);
 	}
 
@@ -1257,7 +1264,8 @@ static int apfs_chunk_alloc_free(struct super_block *sb,
 		} else
 			sm->sm_free_count += 1;
 	}
-	mark_buffer_dirty(bmap_bh);
+	if (!err)
+		mark_buffer_dirty(bmap_bh);
 
 fail:
 	brelse(bmap_bh);

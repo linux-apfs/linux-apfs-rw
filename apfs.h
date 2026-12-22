@@ -27,6 +27,7 @@
 #endif
 
 #include "apfs_raw.h"
+#include "apfs_crypto.h"
 
 #define EFSBADCRC	EBADMSG		/* Bad CRC detected */
 #define EFSCORRUPTED	EUCLEAN		/* Filesystem is corrupted */
@@ -240,14 +241,18 @@ struct apfs_nx_transaction {
 /* State bits for buffer heads in a transaction */
 #define BH_TRANS	BH_PrivateStart		/* Attached to a transaction */
 #define BH_CSUM		(BH_PrivateStart + 1)	/* Requires checksum update */
+#define BH_ENCRYPT	(BH_PrivateStart + 2)	/* Requires XTS encryption on commit */
 BUFFER_FNS(TRANS, trans);
 BUFFER_FNS(CSUM, csum);
+BUFFER_FNS(ENCRYPT, encrypt);
 
 /*
  * Additional information for a buffer in a transaction.
  */
 struct apfs_bh_info {
 	struct buffer_head	*bh;	/* The buffer head */
+	struct buffer_head	*io_bh;	/* Optional encrypted staging bdev bh */
+	struct super_block	*sb;	/* Owning volume sb (for per-volume crypto) */
 	struct list_head	list;	/* List of buffers in the transaction */
 };
 
@@ -355,6 +360,7 @@ struct apfs_omap_map {
 struct apfs_omap_rec {
 	u64 oid;
 	u64 bno;
+	u32 flags;
 };
 
 #define APFS_OMAP_CACHE_SLOTS		128
@@ -409,6 +415,7 @@ struct apfs_sb_info {
 	kgid_t s_gid;			/* gid to override on-disk gid */
 	unsigned int s_mount_opt;
 
+	struct apfs_crypto_ctx s_crypto; /* Volume XTS-AES decryption context */
 	struct apfs_crypto_state_val *s_dflt_pfk; /* default per-file key */
 
 	struct inode *s_private_dir;	/* Inode for the private directory */
@@ -437,6 +444,34 @@ static inline bool apfs_vol_is_encrypted(struct super_block *sb)
 	struct apfs_superblock *vsb_raw = APFS_SB(sb)->s_vsb_raw;
 
 	return (vsb_raw->apfs_fs_flags & cpu_to_le64(APFS_FS_UNENCRYPTED)) == 0;
+}
+
+/**
+ * apfs_vol_is_onekey - Check if an encrypted volume uses a single VEK
+ * @sb: superblock
+ */
+static inline bool apfs_vol_is_onekey(struct super_block *sb)
+{
+	struct apfs_superblock *vsb_raw = APFS_SB(sb)->s_vsb_raw;
+
+	return apfs_vol_is_encrypted(sb) &&
+	       (vsb_raw->apfs_fs_flags & cpu_to_le64(APFS_FS_ONEKEY)) != 0;
+}
+
+/**
+ * apfs_vol_is_sw_crypto_rw_capable - Can this encrypted volume allow experimental RW?
+ * @sb: superblock
+ *
+ * Requires an active xts(aes) VEK context, APFS_FS_ONEKEY (whole-volume key,
+ * no per-file keys), and 4 KiB page/block alignment.
+ */
+static inline bool apfs_vol_is_sw_crypto_rw_capable(struct super_block *sb)
+{
+	struct apfs_sb_info *sbi = APFS_SB(sb);
+
+	return sbi->s_crypto.enabled && apfs_vol_is_onekey(sb) &&
+	       !(sbi->s_vsb_raw->apfs_fs_flags & cpu_to_le64(APFS_FS_PFK)) &&
+	       PAGE_SIZE == 4096 && sb->s_blocksize == 4096;
 }
 
 /**
@@ -946,6 +981,7 @@ extern struct apfs_query *apfs_alloc_query(struct apfs_node *node,
 					   struct apfs_query *parent);
 extern void apfs_free_query(struct apfs_query *query);
 extern int apfs_btree_query(struct super_block *sb, struct apfs_query **query);
+extern int apfs_omap_lookup_block_flags(struct super_block *sb, struct apfs_omap *omap, u64 id, u64 *block, u32 *flags, bool write);
 extern int apfs_omap_lookup_block(struct super_block *sb, struct apfs_omap *omap, u64 id, u64 *block, bool write);
 extern int apfs_omap_lookup_newest_block(struct super_block *sb, struct apfs_omap *omap, u64 id, u64 *block, bool write);
 extern int apfs_create_omap_rec(struct super_block *sb, u64 oid, u64 bno);
@@ -1023,6 +1059,7 @@ extern int apfs_any_orphan_ino(struct super_block *sb, u64 *ino_p);
 /* extents.c */
 extern int apfs_extent_from_query(struct apfs_query *query,
 				  struct apfs_file_extent *extent);
+extern int apfs_logic_to_phys_bno_crypto(struct apfs_dstream_info *dstream, sector_t dsblock, u64 *bno, u64 *crypto_blk);
 extern int apfs_logic_to_phys_bno(struct apfs_dstream_info *dstream, sector_t dsblock, u64 *bno);
 extern int __apfs_get_block(struct apfs_dstream_info *dstream, sector_t iblock,
 			    struct buffer_head *bh_result, int create);
@@ -1042,6 +1079,7 @@ extern int apfs_clone_file_range(struct file *src_file, loff_t off, struct file 
 extern int apfs_clone_extents(struct apfs_dstream_info *dstream, u64 new_id);
 extern int apfs_nonsparse_dstream_read(struct apfs_dstream_info *dstream, void *buf, size_t count, u64 offset);
 extern void apfs_nonsparse_dstream_preread(struct apfs_dstream_info *dstream);
+extern void apfs_dstream_preread_range(struct apfs_dstream_info *dstream, sector_t start_blk, sector_t end_blk);
 
 /* file.c */
 extern int apfs_file_mmap(struct file *file, struct vm_area_struct *vma);
@@ -1158,6 +1196,7 @@ extern int apfs_create_cpm_block(struct super_block *sb, u64 bno, struct buffer_
 extern int apfs_create_cpoint_map(struct super_block *sb, struct apfs_checkpoint_map_phys *cpm, struct apfs_obj_phys *obj, u64 bno, u32 size);
 extern struct apfs_ephemeral_object_info *apfs_ephemeral_object_lookup(struct super_block *sb, u64 oid);
 extern struct buffer_head *apfs_read_object_block(struct super_block *sb, u64 bno, bool write, bool preserve);
+extern struct buffer_head *apfs_read_encrypted_object_block(struct super_block *sb, u64 bno, bool preserve);
 extern u32 apfs_index_in_data_area(struct super_block *sb, u64 bno);
 extern u64 apfs_data_index_to_bno(struct super_block *sb, u32 index);
 
@@ -1190,7 +1229,10 @@ extern int apfs_transaction_commit(struct super_block *sb);
 extern void apfs_inode_join_transaction(struct super_block *sb, struct inode *inode);
 extern int apfs_transaction_join(struct super_block *sb,
 				 struct buffer_head *bh);
+extern void apfs_transaction_mark_encrypt(struct super_block *sb,
+					  struct buffer_head *bh);
 void apfs_transaction_abort(struct super_block *sb);
+extern int apfs_transaction_force_ro(struct super_block *sb);
 extern int apfs_transaction_flush_all_inodes(struct super_block *sb);
 extern int apfs_read_ephemeral_objects(struct super_block *sb);
 

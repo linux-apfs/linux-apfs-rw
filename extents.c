@@ -177,14 +177,15 @@ done:
 }
 
 /**
- * apfs_logic_to_phys_bno - Find the physical block number for a dstream block
+ * apfs_logic_to_phys_bno_crypto - Find physical bno and crypto tweak block for a dstream block
  * @dstream:	data stream info
  * @dsblock:	logical number of the wanted block
  * @bno:	on return, the physical block number (or zero for holes)
+ * @crypto_blk:	optional return parameter for the block's XTS tweak base (0 if unencrypted)
  *
  * Returns 0 on success or a negative error code in case of failure.
  */
-int apfs_logic_to_phys_bno(struct apfs_dstream_info *dstream, sector_t dsblock, u64 *bno)
+int apfs_logic_to_phys_bno_crypto(struct apfs_dstream_info *dstream, sector_t dsblock, u64 *bno, u64 *crypto_blk)
 {
 	struct super_block *sb = dstream->ds_sb;
 	struct apfs_file_extent ext;
@@ -197,13 +198,30 @@ int apfs_logic_to_phys_bno(struct apfs_dstream_info *dstream, sector_t dsblock, 
 
 	if (apfs_ext_is_hole(&ext)) {
 		*bno = 0;
+		if (crypto_blk)
+			*crypto_blk = 0;
 		return 0;
 	}
 
 	/* Find the block offset of iblock within the extent */
 	blk_off = dsblock - (ext.logical_addr >> sb->s_blocksize_bits);
 	*bno = ext.phys_block_num + blk_off;
+	if (crypto_blk)
+		*crypto_blk = ext.crypto_id ? (ext.crypto_id + blk_off) : 0;
 	return 0;
+}
+
+/**
+ * apfs_logic_to_phys_bno - Find the physical block number for a dstream block
+ * @dstream:	data stream info
+ * @dsblock:	logical number of the wanted block
+ * @bno:	on return, the physical block number (or zero for holes)
+ *
+ * Returns 0 on success or a negative error code in case of failure.
+ */
+int apfs_logic_to_phys_bno(struct apfs_dstream_info *dstream, sector_t dsblock, u64 *bno)
+{
+	return apfs_logic_to_phys_bno_crypto(dstream, dsblock, bno, NULL);
 }
 
 /* This does the same as apfs_get_block(), but without taking any locks */
@@ -325,8 +343,13 @@ static int apfs_shrink_extent_head(struct apfs_query *query, struct apfs_dstream
 	/* This is the actual shrinkage of the logical extent */
 	key.logical_addr = cpu_to_le64(start);
 	apfs_set_extent_length(&val, new_len);
-	if (!apfs_ext_is_hole(&extent))
-		le64_add_cpu(&val.phys_block_num, head_len >> sb->s_blocksize_bits);
+	if (!apfs_ext_is_hole(&extent)) {
+		u64 head_blks = head_len >> sb->s_blocksize_bits;
+
+		le64_add_cpu(&val.phys_block_num, head_blks);
+		if (apfs_vol_is_onekey(sb) && extent.crypto_id)
+			le64_add_cpu(&val.crypto_id, head_blks);
+	}
 	return apfs_btree_replace(query, &key, sizeof(key), &val, sizeof(val));
 }
 
@@ -427,7 +450,9 @@ static int apfs_update_tail_extent(struct apfs_dstream_info *dstream, const stru
 	raw_key.logical_addr = cpu_to_le64(extent->logical_addr);
 	raw_val.len_and_flags = cpu_to_le64(extent->len);
 	raw_val.phys_block_num = cpu_to_le64(extent->phys_block_num);
-	if (apfs_vol_is_encrypted(sb))
+	if (apfs_vol_is_onekey(sb))
+		new_crypto = extent->phys_block_num;
+	else if (apfs_vol_is_encrypted(sb))
 		new_crypto = extent_id;
 	else
 		new_crypto = 0;
@@ -563,8 +588,11 @@ static int apfs_split_extent(struct apfs_query *query, u64 div)
 
 	/* Insert the second half right after the first */
 	key2.logical_addr = cpu_to_le64(div);
-	if (!apfs_ext_is_hole(&extent))
+	if (!apfs_ext_is_hole(&extent)) {
 		val2.phys_block_num = cpu_to_le64(extent.phys_block_num + blkcount1);
+		if (apfs_vol_is_onekey(sb) && extent.crypto_id)
+			val2.crypto_id = cpu_to_le64(extent.crypto_id + blkcount1);
+	}
 	apfs_set_extent_length(&val2, len2);
 	err = apfs_btree_insert(query, &key2, sizeof(key2), &val2, sizeof(val2));
 	if (err) {
@@ -602,7 +630,9 @@ static int apfs_update_mid_extent(struct apfs_dstream_info *dstream, const struc
 	raw_key.logical_addr = cpu_to_le64(extent->logical_addr);
 	raw_val.len_and_flags = cpu_to_le64(extent->len);
 	raw_val.phys_block_num = cpu_to_le64(extent->phys_block_num);
-	if (apfs_vol_is_encrypted(sb))
+	if (apfs_vol_is_onekey(sb))
+		new_crypto = extent->phys_block_num;
+	else if (apfs_vol_is_encrypted(sb))
 		new_crypto = extent_id;
 	else
 		new_crypto = 0;
@@ -1166,7 +1196,7 @@ static int apfs_create_hole(struct apfs_dstream_info *dstream, u64 start, u64 en
 	raw_key.logical_addr = cpu_to_le64(start);
 	raw_val.len_and_flags = cpu_to_le64(end - start);
 	raw_val.phys_block_num = cpu_to_le64(0); /* It's a hole... */
-	raw_val.crypto_id = cpu_to_le64(apfs_vol_is_encrypted(sb) ? extent_id : 0);
+	raw_val.crypto_id = cpu_to_le64((apfs_vol_is_encrypted(sb) && !apfs_vol_is_onekey(sb)) ? extent_id : 0);
 
 	query = apfs_alloc_query(sbi->s_cat_root, NULL /* parent */);
 	if (!query)
@@ -1379,6 +1409,8 @@ static int apfs_dstream_get_new_block(struct apfs_dstream_info *dstream, u64 dsb
 		err = apfs_transaction_join(sb, bh_result);
 		if (err)
 			return err;
+		if (APFS_SB(sb)->s_crypto.enabled)
+			apfs_transaction_mark_encrypt(sb, bh_result);
 
 		if (!buffer_uptodate(bh_result)) {
 			/*
@@ -1418,7 +1450,8 @@ static int apfs_dstream_get_new_block(struct apfs_dstream_info *dstream, u64 dsb
 	/* TODO: allow dirty caches of several blocks in the middle of a file */
 	if (!in_snap && apfs_dstream_cache_is_tail(dstream) &&
 	    logical_addr == cache->logical_addr + cache->len &&
-	    phys_bno == cache->phys_block_num + cache_blks) {
+	    phys_bno == cache->phys_block_num + cache_blks &&
+	    (!apfs_vol_is_onekey(sb) || cache->crypto_id == cache->phys_block_num)) {
 		cache->len += sb->s_blocksize;
 		dstream->ds_ext_dirty = true;
 		return 0;
@@ -1446,6 +1479,8 @@ static int apfs_dstream_get_new_block(struct apfs_dstream_info *dstream, u64 dsb
 	cache->logical_addr = logical_addr;
 	cache->phys_block_num = phys_bno;
 	cache->len = sb->s_blocksize;
+	cache->crypto_id = apfs_vol_is_onekey(sb) ? phys_bno :
+			   (apfs_vol_is_encrypted(sb) ? dstream->ds_id : 0);
 	dstream->ds_ext_dirty = true;
 	return 0;
 }
@@ -1769,28 +1804,34 @@ int apfs_clone_file_range(struct file *src_file, loff_t off, struct file *dst_fi
 	if (off != 0 || destoff != 0 || len != 0)
 		return -EINVAL;
 
+	lock_two_nondirectories(src_inode, dst_inode);
+
 	/*
 	 * Clones here work in two steps: first the user creates an empty target
 	 * file, and then the user calls the ioctl, which replaces the file with
 	 * a clone. This is not atomic, of course.
 	 */
-	if (dst_ai->i_has_dstream || dst_ai->i_bsd_flags & APFS_INOBSD_COMPRESSED) {
+	if (dst_ai->i_has_dstream || dst_inode->i_size != 0 ||
+	    (dst_ai->i_bsd_flags & APFS_INOBSD_COMPRESSED)) {
 		apfs_warn(sb, "clones can only replace freshly created files");
-		return -EOPNOTSUPP;
+		err = -EOPNOTSUPP;
+		goto out_unlock;
 	}
 	if (dst_ai->i_int_flags & xfield_flags) {
 		apfs_warn(sb, "clone can't replace a file that has xfields");
-		return -EOPNOTSUPP;
+		err = -EOPNOTSUPP;
+		goto out_unlock;
 	}
 
-	if (!src_ai->i_has_dstream) {
-		apfs_warn(sb, "can't clone a file with no dstream");
-		return -EOPNOTSUPP;
+	if (!src_ai->i_has_dstream || (src_ai->i_bsd_flags & APFS_INOBSD_COMPRESSED)) {
+		apfs_warn(sb, "can't clone compressed or dstream-less files");
+		err = -EOPNOTSUPP;
+		goto out_unlock;
 	}
 
 	err = apfs_transaction_start(sb, APFS_TRANS_REG);
 	if (err)
-		return err;
+		goto out_unlock;
 	apfs_inode_join_transaction(sb, src_inode);
 	apfs_inode_join_transaction(sb, dst_inode);
 
@@ -1856,10 +1897,22 @@ int apfs_clone_file_range(struct file *src_file, loff_t off, struct file *dst_fi
 	err = apfs_transaction_commit(sb);
 	if (err)
 		goto fail;
-	return dst_ds->ds_size;
+	{
+		loff_t cloned_size = dst_ds->ds_size;
+
+		unlock_two_nondirectories(src_inode, dst_inode);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)
+		return cloned_size;
+#else
+		(void)cloned_size;
+		return 0;
+#endif
+	}
 
 fail:
 	apfs_transaction_abort(sb);
+out_unlock:
+	unlock_two_nondirectories(src_inode, dst_inode);
 	return err;
 }
 
@@ -1895,7 +1948,10 @@ static int apfs_extent_create_record(struct super_block *sb, u64 dstream_id, str
 	raw_key.logical_addr = cpu_to_le64(extent->logical_addr);
 	raw_val.len_and_flags = cpu_to_le64(extent->len);
 	raw_val.phys_block_num = cpu_to_le64(extent->phys_block_num);
-	raw_val.crypto_id = cpu_to_le64(apfs_vol_is_encrypted(sb) ? dstream_id : 0); /* TODO */
+	if (apfs_vol_is_onekey(sb))
+		raw_val.crypto_id = cpu_to_le64(extent->crypto_id);
+	else
+		raw_val.crypto_id = cpu_to_le64(apfs_vol_is_encrypted(sb) ? dstream_id : 0); /* TODO */
 
 	ret = apfs_btree_insert(query, &raw_key, sizeof(raw_key), &raw_val, sizeof(raw_val));
 	if (ret)
@@ -2254,13 +2310,22 @@ int apfs_clone_extents(struct apfs_dstream_info *dstream, u64 new_id)
  * @count:	exact number of bytes to read
  * @offset:	dstream offset to read from
  *
+ * Reads directly from the block-device cache and XTS-decrypts on encrypted
+ * volumes. Safe for xattr dstreams (encrypted immediately into bdev buffers on
+ * write) and committed regular-file dstreams, but must not be called on an
+ * encrypted regular-file dstream with uncommitted page-cache writes.
+ *
  * Returns 0 on success or a negative error code in case of failure.
  */
 int apfs_nonsparse_dstream_read(struct apfs_dstream_info *dstream, void *buf, size_t count, u64 offset)
 {
 	struct super_block *sb = dstream->ds_sb;
+	struct apfs_sb_info *sbi = APFS_SB(sb);
+	bool encrypted = sbi->s_crypto.enabled;
 	u64 logical_start_block, logical_end_block, log_bno, blkcnt, idx;
 	struct buffer_head **bhs = NULL;
+	u64 *crypto_blks = NULL;
+	void *dec_buf = NULL;
 	int ret = 0;
 
 	/* Save myself from thinking about overflow here */
@@ -2282,13 +2347,24 @@ int apfs_nonsparse_dstream_read(struct apfs_dstream_info *dstream, void *buf, si
 	if (!bhs)
 		return -ENOMEM;
 
+	if (encrypted) {
+		crypto_blks = kcalloc(blkcnt, sizeof(*crypto_blks), GFP_KERNEL);
+		dec_buf = kmalloc(sb->s_blocksize, GFP_KERNEL);
+		if (!crypto_blks || !dec_buf) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+
 	for (log_bno = logical_start_block; log_bno < logical_end_block; log_bno++) {
 		struct buffer_head *bh = NULL;
 		u64 bno = 0;
+		u64 crypto_blk = 0;
 
 		idx = log_bno - logical_start_block;
 
-		ret = apfs_logic_to_phys_bno(dstream, log_bno, &bno);
+		ret = apfs_logic_to_phys_bno_crypto(dstream, log_bno, &bno,
+						    encrypted ? &crypto_blk : NULL);
 		if (ret)
 			goto out;
 		if (bno == 0) {
@@ -2296,6 +2372,8 @@ int apfs_nonsparse_dstream_read(struct apfs_dstream_info *dstream, void *buf, si
 			ret = -EFSCORRUPTED;
 			goto out;
 		}
+		if (encrypted)
+			crypto_blks[idx] = crypto_blk;
 
 		bhs[idx] = __apfs_getblk(sb, bno);
 		if (!bhs[idx]) {
@@ -2306,9 +2384,13 @@ int apfs_nonsparse_dstream_read(struct apfs_dstream_info *dstream, void *buf, si
 
 		bh = bhs[idx];
 		if (!buffer_uptodate(bh)) {
-			get_bh(bh);
 			lock_buffer(bh);
-			apfs_submit_bh(REQ_OP_READ, 0, bh);
+			if (buffer_uptodate(bh)) {
+				unlock_buffer(bh);
+			} else {
+				get_bh(bh);
+				apfs_submit_bh(REQ_OP_READ, 0, bh);
+			}
 		}
 	}
 
@@ -2333,17 +2415,75 @@ int apfs_nonsparse_dstream_read(struct apfs_dstream_info *dstream, void *buf, si
 		else
 			left_in_block = sb->s_blocksize - off_in_block;
 
-		memcpy(buf, bhs[idx]->b_data + off_in_block, left_in_block);
+		if (encrypted && crypto_blks[idx] != 0) {
+			u64 base_tweak = crypto_blks[idx] << (sb->s_blocksize_bits - APFS_CRYPTO_SECTOR_SHIFT);
+
+			memcpy(dec_buf, bhs[idx]->b_data, sb->s_blocksize);
+			ret = apfs_decrypt_buf(&sbi->s_crypto, dec_buf,
+					       sb->s_blocksize, base_tweak);
+			if (ret)
+				goto out;
+			memcpy(buf, (u8 *)dec_buf + off_in_block, left_in_block);
+		} else {
+			memcpy(buf, bhs[idx]->b_data + off_in_block, left_in_block);
+		}
 		buf += left_in_block;
 	}
 
 out:
+	if (dec_buf) {
+		memzero_explicit(dec_buf, sb->s_blocksize);
+		kfree(dec_buf);
+	}
+	kfree(crypto_blks);
 	if (bhs) {
 		for (idx = 0; idx < blkcnt; idx++)
 			brelse(bhs[idx]);
 		kfree(bhs);
 	}
 	return ret;
+}
+
+/**
+ * apfs_dstream_preread_range - Issue non-blocking prereads for a block range
+ * @dstream:	dstream to preread
+ * @start_blk:	first logical block to preread
+ * @end_blk:	exclusive upper bound logical block
+ */
+void apfs_dstream_preread_range(struct apfs_dstream_info *dstream,
+				sector_t start_blk, sector_t end_blk)
+{
+	struct super_block *sb = dstream->ds_sb;
+	u64 ds_blocks = apfs_size_to_blocks(sb, dstream->ds_size);
+	sector_t log_bno;
+
+	if (end_blk > ds_blocks)
+		end_blk = ds_blocks;
+
+	for (log_bno = start_blk; log_bno < end_blk; log_bno++) {
+		struct buffer_head *bh = NULL;
+		u64 bno = 0;
+		int ret;
+
+		ret = apfs_logic_to_phys_bno(dstream, log_bno, &bno);
+		if (ret)
+			return;
+		if (bno == 0)
+			continue;
+
+		bh = __apfs_getblk(sb, bno);
+		if (!bh)
+			return;
+		if (!buffer_uptodate(bh) && trylock_buffer(bh)) {
+			if (buffer_uptodate(bh)) {
+				unlock_buffer(bh);
+			} else {
+				get_bh(bh);
+				apfs_submit_bh(REQ_OP_READ, 0, bh);
+			}
+		}
+		brelse(bh);
+	}
 }
 
 /**

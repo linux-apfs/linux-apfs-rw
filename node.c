@@ -87,16 +87,66 @@ struct apfs_node *apfs_read_node(struct super_block *sb, u64 oid, u32 storage,
 	struct apfs_btree_node_phys *raw = NULL;
 	struct apfs_node *node = NULL;
 	struct apfs_nloc *free_head = NULL;
+	char *dec_buf = NULL;
+	u32 omap_flags = 0;
 	u64 bno;
 	int err;
 
 	switch (storage) {
 	case APFS_OBJ_VIRTUAL:
 		/* All virtual nodes are inside a volume, at least for now */
-		err = apfs_omap_lookup_block(sb, sbi->s_omap, oid, &bno, write);
+		err = apfs_omap_lookup_block_flags(sb, sbi->s_omap, oid, &bno,
+						   &omap_flags, write);
 		if (err) {
 			apfs_err(sb, "omap lookup failed for oid 0x%llx", oid);
 			return ERR_PTR(err);
+		}
+		if (omap_flags & APFS_OMAP_VAL_ENCRYPTED) {
+			bool in_trans;
+
+			if (!sbi->s_crypto.enabled) {
+				apfs_err(sb, "encrypted metadata node 0x%llx requires volume key", bno);
+				return ERR_PTR(-ENOKEY);
+			}
+			bh = apfs_sb_bread(sb, bno);
+			if (!bh) {
+				apfs_err(sb, "failed to read encrypted node block 0x%llx", bno);
+				return ERR_PTR(-EIO);
+			}
+			if (write) {
+				if (WARN_ON_ONCE(!buffer_trans(bh))) {
+					brelse(bh);
+					return ERR_PTR(-EFSCORRUPTED);
+				}
+				raw = (struct apfs_btree_node_phys *)bh->b_data;
+				break;
+			}
+			dec_buf = kmalloc(sb->s_blocksize, GFP_KERNEL);
+			if (!dec_buf) {
+				brelse(bh);
+				return ERR_PTR(-ENOMEM);
+			}
+			in_trans = buffer_trans(bh);
+			memcpy(dec_buf, bh->b_data, sb->s_blocksize);
+			brelse(bh);
+			bh = NULL;
+
+			if (!in_trans) {
+				err = apfs_decrypt_buf(&sbi->s_crypto, dec_buf, sb->s_blocksize,
+						       bno << (sb->s_blocksize_bits - APFS_CRYPTO_SECTOR_SHIFT));
+				if (err) {
+					kfree(dec_buf);
+					return ERR_PTR(err);
+				}
+				if (!apfs_multiblock_verify_csum(dec_buf, sb->s_blocksize)) {
+					apfs_err(sb, "checksum failed after decrypting node in block 0x%llx",
+						 (unsigned long long)bno);
+					kfree(dec_buf);
+					return ERR_PTR(-EFSBADCRC);
+				}
+			}
+			raw = (struct apfs_btree_node_phys *)dec_buf;
+			break;
 		}
 		/* CoW has already been done, don't worry about snapshots */
 		bh = apfs_read_object_block(sb, bno, write, false /* preserve */);
@@ -141,6 +191,7 @@ struct apfs_node *apfs_read_node(struct super_block *sb, u64 oid, u32 storage,
 	node = kmalloc(sizeof(*node), GFP_KERNEL);
 	if (!node) {
 		brelse(bh);
+		kfree(dec_buf);
 		return ERR_PTR(-ENOMEM);
 	}
 
@@ -162,10 +213,10 @@ struct apfs_node *apfs_read_node(struct super_block *sb, u64 oid, u32 storage,
 	node->object.oid = oid;
 	node->object.o_bh = bh;
 	node->object.data = (char *)raw;
-	node->object.ephemeral = !bh;
+	node->object.ephemeral = (storage == APFS_OBJ_EPHEMERAL);
 
-	/* Ephemeral objects already got checked on mount */
-	if (!node->object.ephemeral && nxi->nx_flags & APFS_CHECK_NODES && !apfs_obj_verify_csum(sb, bh)) {
+	/* Ephemeral objects and decrypted nodes already got checksum-verified */
+	if (bh && nxi->nx_flags & APFS_CHECK_NODES && !apfs_obj_verify_csum(sb, bh)) {
 		/* TODO: don't check this twice for virtual/physical objects */
 		apfs_err(sb, "bad checksum for node in block 0x%llx", (unsigned long long)bno);
 		apfs_node_free(node);
@@ -425,7 +476,10 @@ static struct apfs_node *apfs_create_node(struct super_block *sb, u32 storage)
 		err = apfs_transaction_join(sb, bh);
 		if (err)
 			goto fail;
+		memset(raw, 0, sb->s_blocksize);
 		set_buffer_csum(bh);
+		if (storage == APFS_OBJ_VIRTUAL && sbi->s_crypto.enabled)
+			apfs_transaction_mark_encrypt(sb, bh);
 	}
 
 	/* Set most of the object header, but the subtype is up to the caller */

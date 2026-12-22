@@ -56,8 +56,12 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 	lock_page(page);
 	wait_for_stable_page(page);
 	if (page->mapping != inode->i_mapping) {
+		unlock_page(page);
 		ret = VM_FAULT_NOPAGE;
-		goto out_unlock;
+		err = apfs_transaction_commit(sb);
+		if (err)
+			apfs_transaction_abort(sb);
+		goto out;
 	}
 
 	if (!page_has_buffers(page)) {
