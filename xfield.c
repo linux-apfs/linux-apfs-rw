@@ -94,7 +94,7 @@ int apfs_insert_xfield(u8 *buffer, int buflen, const struct apfs_x_field *xkey,
 	void *curr_xval;
 	int count;
 	int rest = buflen;
-	u16 used_data;
+	int used_data;
 	int xlen, padded_xlen;
 	int meta_len, total_len;
 	int i;
@@ -163,7 +163,7 @@ int apfs_insert_xfield(u8 *buffer, int buflen, const struct apfs_x_field *xkey,
 
 done:
 	total_len = used_data + meta_len;
-	if (total_len > buflen)
+	if (used_data < 0 || used_data > U16_MAX || total_len > buflen)
 		return 0;
 	blob->xf_num_exts = cpu_to_le16(count);
 	blob->xf_used_data = cpu_to_le16(used_data);
