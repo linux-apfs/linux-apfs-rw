@@ -84,6 +84,7 @@ void apfs_init_unicursor(struct apfs_unicursor *cursor, const char *utf8str, uns
 	cursor->utf8curr = utf8str;
 	cursor->total_len = total_len;
 	cursor->length = -1;
+	cursor->start_pos = 0;
 	cursor->last_pos = -1;
 	cursor->last_ccc = 0;
 }
@@ -224,20 +225,21 @@ static unicode_t apfs_normalize_char(unicode_t utf32char, int off,
  * substring that begins at @utf8str and ends at the first nonconsecutive
  * starter. Or 0 if the substring has invalid UTF-8.
  */
-static int apfs_get_normalization_length(const char *utf8str, unsigned int total_len, bool case_fold)
+static int apfs_get_normalization_length(const char *utf8str, unsigned int total_len, int start_pos, bool case_fold)
 {
 	int utf8len, pos, norm_len = 0;
 	bool starters_over = false;
+	bool first = true;
 	unicode_t utf32char;
 
 	while (1) {
 		if (!total_len || !*utf8str)
 			return norm_len;
 		utf8len = utf8_to_utf32(utf8str, min(total_len, 4U), &utf32char);
-		if (utf8len < 0) /* Invalid unicode; don't normalize anything */
+		if (utf8len <= 0) /* Invalid unicode; don't normalize anything */
 			return 0;
 
-		for (pos = 0;; pos++, norm_len++) {
+		for (pos = first ? start_pos : 0;; pos++, norm_len++) {
 			unicode_t utf32norm;
 			u8 ccc;
 
@@ -254,6 +256,7 @@ static int apfs_get_normalization_length(const char *utf8str, unsigned int total
 			else if (starters_over) /* Reached the next starter */
 				return norm_len;
 		}
+		first = false;
 		utf8str += utf8len;
 		total_len -= utf8len;
 	}
@@ -278,13 +281,14 @@ unicode_t apfs_normalize_next(struct apfs_unicursor *cursor, bool case_fold)
 	const char *utf8str = cursor->utf8curr;
 	unsigned int total_len = cursor->total_len;
 	int str_pos, min_pos = -1;
+	bool first;
 	unicode_t utf32min = 0;
 	u8 min_ccc;
 
 new_starter:
-	if (likely(isascii(*utf8str))) {
-		if (!total_len)
-			return 0;
+	if (!total_len)
+		return 0;
+	if (cursor->start_pos == 0 && likely(isascii(*utf8str))) {
 		cursor->utf8curr = utf8str + 1;
 		cursor->total_len = total_len - 1;
 		if (case_fold)
@@ -293,27 +297,41 @@ new_starter:
 	}
 
 	if (cursor->length < 0) {
-		cursor->length = apfs_get_normalization_length(utf8str, total_len, case_fold);
+		cursor->length = apfs_get_normalization_length(utf8str, total_len,
+							       cursor->start_pos,
+							       case_fold);
 		if (cursor->length == 0)
 			return 0;
 	}
 
 	str_pos = 0;
 	min_ccc = 0xFF;	/* Above all possible ccc's */
+	first = true;
 
 	while (1) {
 		unicode_t utf32char;
-		int utf8len, pos;
+		int utf8len, pos, next_start_pos = 0;
 
+		if (!total_len || !*utf8str)
+			return 0;
 		utf8len = utf8_to_utf32(utf8str, min(total_len, 4U), &utf32char);
-		for (pos = 0;; pos++, str_pos++) {
+		if (utf8len <= 0)
+			return 0;
+
+		for (pos = first ? cursor->start_pos : 0;; pos++, str_pos++) {
 			unicode_t utf32norm;
 			u8 ccc;
 
 			utf32norm = apfs_normalize_char(utf32char, pos,
 							case_fold);
-			if (utf32norm == NORM_END)
+			if (utf32norm == NORM_END) {
+				next_start_pos = 0;
 				break;
+			}
+			if (str_pos >= cursor->length) {
+				next_start_pos = pos;
+				break;
+			}
 
 			apfs_trie_find(apfs_ccc_trie, utf32norm, &ccc,
 				       true /* is_ccc */);
@@ -327,10 +345,13 @@ new_starter:
 				min_pos = str_pos;
 			}
 		}
+		first = false;
 
-		utf8str += utf8len;
-		total_len -= utf8len;
-		if (str_pos == cursor->length) {
+		if (next_start_pos == 0) {
+			utf8str += utf8len;
+			total_len -= utf8len;
+		}
+		if (str_pos >= cursor->length) {
 			/* Reached the following starter */
 			if (min_ccc != 0xFF) {
 				/* Not done with this substring yet */
@@ -340,6 +361,7 @@ new_starter:
 			}
 			/* Continue from the next starter */
 			apfs_init_unicursor(cursor, utf8str, total_len);
+			cursor->start_pos = next_start_pos;
 			goto new_starter;
 		}
 	}
