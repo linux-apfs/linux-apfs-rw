@@ -1,4 +1,7 @@
 .*
+!.gitignore
+!.copr/
+!.copr/Makefile
 *.swp
 *.d
 *.o
@@ -10,3 +13,6 @@
 *.mod
 tags
 version.h
+build/
+srpms/
+.copr-rpmbuild/
