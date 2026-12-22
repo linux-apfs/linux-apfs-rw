@@ -251,8 +251,8 @@ static int apfs_check_fusion_uuid(struct super_block *sb)
 
 	/* Tier 2 also has a copy of the superblock in block zero */
 	bh = apfs_sb_bread(sb, nxi->nx_tier2_bno);
-	if (IS_ERR(bh))
-		return PTR_ERR(bh);
+	if (!bh)
+		return -EIO;
 	tier2_raw = (struct apfs_nx_superblock *)bh->b_data;
 	import_uuid(&tier2_uuid, tier2_raw->nx_fusion_uuid);
 	brelse(bh);
@@ -342,8 +342,13 @@ static int apfs_read_main_super(struct super_block *sb)
 		goto out;
 	}
 	desc_blocks = le32_to_cpu(msb_raw->nx_xp_desc_blocks);
-	if (desc_blocks > 10000) { /* Arbitrary loop limit, is it enough? */
-		apfs_err(sb, "too many checkpoint descriptors?");
+	if (!desc_blocks || desc_blocks > 10000) { /* Arbitrary loop limit, is it enough? */
+		apfs_err(sb, "invalid checkpoint descriptor block count (%u)", desc_blocks);
+		err = -EFSCORRUPTED;
+		goto out;
+	}
+	if (!le32_to_cpu(msb_raw->nx_xp_data_blocks)) {
+		apfs_err(sb, "checkpoint data area has zero blocks");
 		err = -EFSCORRUPTED;
 		goto out;
 	}
@@ -1178,8 +1183,6 @@ static int apfs_show_options(struct seq_file *seq, struct dentry *root)
 
 int apfs_sync_fs(struct super_block *sb, int wait)
 {
-	int err;
-
 	if (sb_rdonly(sb))
 		return 0;
 
@@ -1187,14 +1190,7 @@ int apfs_sync_fs(struct super_block *sb, int wait)
 	if (wait == 0)
 		return 0;
 
-	err = apfs_transaction_start(sb, APFS_TRANS_SYNC);
-	if (err)
-		return err;
-	APFS_SB(sb)->s_nxi->nx_transaction.t_state |= APFS_NX_TRANS_FORCE_COMMIT;
-	err = apfs_transaction_commit(sb);
-	if (err)
-		apfs_transaction_abort(sb);
-	return err;
+	return apfs_transaction_sync(sb);
 }
 
 /* Only supports read-only remounts; never transitions a read-only mount to RW */
@@ -1406,13 +1402,19 @@ static int parse_options(struct apfs_sb_info *sbi, char *options)
 				return -EINVAL;
 			}
 			break;
-		case Opt_vol:
-			err = match_int(&args[0], &sbi->s_vol_nr);
-			if (err) {
+		case Opt_vol: {
+			char vol_buf[16];
+			u32 vol_nr;
+
+			if (match_strlcpy(vol_buf, &args[0], sizeof(vol_buf)) >= sizeof(vol_buf) ||
+			    kstrtou32(vol_buf, 10, &vol_nr) ||
+			    vol_nr > INT_MAX) {
 				apfs_err(NULL, "invalid volume number");
 				return -EINVAL;
 			}
+			sbi->s_vol_nr = vol_nr;
 			break;
+		}
 		case Opt_snap:
 			kfree(sbi->s_snap_name);
 			sbi->s_snap_name = match_strdup(&args[0]);
@@ -1663,13 +1665,12 @@ static int apfs_check_vol_features(struct super_block *sb)
 		}
 		apfs_warn(sb, "volume has dataless snapshots");
 	}
-	if (features & APFS_INCOMPAT_ENC_ROLLED) {
-		if (le64_to_cpu(vsb_raw->apfs_er_state_oid) != 0) {
-			apfs_warn(sb, "unfinished encryption rolling is not supported");
-			return -EINVAL;
-		}
-		apfs_info(sb, "volume has completed encryption rolling");
+	if (le64_to_cpu(vsb_raw->apfs_er_state_oid) != 0) {
+		apfs_warn(sb, "unfinished encryption rolling is not supported");
+		return -EINVAL;
 	}
+	if (features & APFS_INCOMPAT_ENC_ROLLED)
+		apfs_info(sb, "volume has completed encryption rolling");
 	if (features & APFS_INCOMPAT_INCOMPLETE_RESTORE) {
 		apfs_warn(sb, "incomplete restore is not supported");
 		return -EINVAL;
@@ -2397,7 +2398,7 @@ static void apfs_free_sb_info(struct super_block *sb)
 	sbi->s_tier2_path = NULL;
 	apfs_crypto_free(&sbi->s_crypto);
 	if (sbi->s_dflt_pfk)
-		kfree(sbi->s_dflt_pfk);
+		apfs_kfree_sensitive(sbi->s_dflt_pfk);
 	kfree(sbi);
 	sbi = NULL;
 }

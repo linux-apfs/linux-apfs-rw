@@ -172,6 +172,10 @@ static int apfs_read_single_ephemeral_object(struct super_block *sb, struct apfs
 	raw_sb = nxi->nx_raw;
 	data_base = le64_to_cpu(raw_sb->nx_xp_data_base);
 	data_blks = le32_to_cpu(raw_sb->nx_xp_data_blocks);
+	if (!data_blks) {
+		apfs_err(sb, "checkpoint data area has zero blocks");
+		return -EFSCORRUPTED;
+	}
 
 	list = nxi->nx_eph_list;
 	count = nxi->nx_eph_count;
@@ -183,6 +187,10 @@ static int apfs_read_single_ephemeral_object(struct super_block *sb, struct apfs
 	bno = le64_to_cpu(map->cpm_paddr);
 	oid = le64_to_cpu(map->cpm_oid);
 	size = le32_to_cpu(map->cpm_size);
+	if (bno < data_base || bno - data_base >= data_blks) {
+		apfs_err(sb, "ephemeral object paddr 0x%llx out of bounds", bno);
+		return -EFSCORRUPTED;
+	}
 	if (size > sb->s_blocksize << 1) {
 		/*
 		 * No reason not to support bigger objects, but there has to be
@@ -199,7 +207,7 @@ static int apfs_read_single_ephemeral_object(struct super_block *sb, struct apfs
 	if (!object)
 		return -ENOMEM;
 
-	data_idx = bno - data_base;
+	data_idx = (int)(bno - data_base);
 	for (i = 0; i < size >> sb->s_blocksize_bits; ++i) {
 		bh = apfs_sb_bread(sb, data_base + data_idx);
 		if (!bh) {
@@ -314,8 +322,9 @@ int apfs_read_ephemeral_objects(struct super_block *sb)
 	desc_index = le32_to_cpu(raw_sb->nx_xp_desc_index);
 	desc_blks = le32_to_cpu(raw_sb->nx_xp_desc_blocks);
 	desc_len = le32_to_cpu(raw_sb->nx_xp_desc_len);
-	if (desc_len == 0 || desc_blks == 0) {
-		apfs_err(sb, "the checkpoint descriptor area seems empty");
+	if (desc_len == 0 || desc_blks == 0 || desc_len > desc_blks) {
+		apfs_err(sb, "invalid checkpoint descriptor area bounds (%u/%u)",
+			 desc_len, desc_blks);
 		return -EFSCORRUPTED;
 	}
 
@@ -391,6 +400,8 @@ void apfs_transaction_init(struct apfs_nx_transaction *trans)
 {
 	trans->t_state = 0;
 	INIT_DELAYED_WORK(&trans->t_work, apfs_trans_commit_work);
+	init_waitqueue_head(&trans->t_commit_wq);
+	trans->t_commit_owner = NULL;
 	INIT_LIST_HEAD(&trans->t_inodes);
 	INIT_LIST_HEAD(&trans->t_buffers);
 	trans->t_buffers_count = 0;
@@ -520,6 +531,7 @@ int apfs_transaction_flush_all_inodes(struct super_block *sb)
 		 */
 		list_del_init(&ai->i_list);
 
+		nx_trans->t_commit_owner = current;
 		nx_trans->t_state |= APFS_NX_TRANS_COMMITTING;
 		up_write(&nxi->nx_big_sem);
 
@@ -527,7 +539,9 @@ int apfs_transaction_flush_all_inodes(struct super_block *sb)
 		iput(inode);
 
 		down_write(&nxi->nx_big_sem);
-		nx_trans->t_state = 0;
+		nx_trans->t_state &= ~APFS_NX_TRANS_COMMITTING;
+		nx_trans->t_commit_owner = NULL;
+		wake_up_all(&nx_trans->t_commit_wq);
 
 		/* Transaction aborted during writeback, error code is lost */
 		if (sb->s_flags & SB_RDONLY) {
@@ -1277,7 +1291,15 @@ int apfs_transaction_force_ro(struct super_block *sb)
 	struct apfs_nx_transaction *nx_trans = &nxi->nx_transaction;
 	int err = 0;
 
+retry:
 	down_write(&nxi->nx_big_sem);
+	if ((nx_trans->t_state & APFS_NX_TRANS_COMMITTING) &&
+	    nx_trans->t_commit_owner != current) {
+		up_write(&nxi->nx_big_sem);
+		wait_event(nx_trans->t_commit_wq,
+			   !(nx_trans->t_state & APFS_NX_TRANS_COMMITTING));
+		goto retry;
+	}
 	if (sb_rdonly(sb)) {
 		up_write(&nxi->nx_big_sem);
 		return 0;
@@ -1300,6 +1322,45 @@ int apfs_transaction_force_ro(struct super_block *sb)
 	sb->s_flags |= SB_RDONLY;
 	up_write(&nxi->nx_big_sem);
 	return 0;
+}
+
+/**
+ * apfs_transaction_sync - Wait for any in-flight commit and force-commit
+ * @sb: superblock structure
+ */
+int apfs_transaction_sync(struct super_block *sb)
+{
+	struct apfs_nxsb_info *nxi = APFS_NXI(sb);
+	struct apfs_nx_transaction *nx_trans = &nxi->nx_transaction;
+	int err;
+
+retry:
+	down_write(&nxi->nx_big_sem);
+	if ((nx_trans->t_state & APFS_NX_TRANS_COMMITTING) &&
+	    nx_trans->t_commit_owner != current) {
+		up_write(&nxi->nx_big_sem);
+		wait_event(nx_trans->t_commit_wq,
+			   !(nx_trans->t_state & APFS_NX_TRANS_COMMITTING));
+		goto retry;
+	}
+	up_write(&nxi->nx_big_sem);
+
+	err = apfs_transaction_start(sb, APFS_TRANS_SYNC);
+	if (err)
+		return err;
+	if ((nx_trans->t_state & APFS_NX_TRANS_COMMITTING) &&
+	    nx_trans->t_commit_owner != current) {
+		nx_trans->t_starts_count--;
+		up_write(&nxi->nx_big_sem);
+		wait_event(nx_trans->t_commit_wq,
+			   !(nx_trans->t_state & APFS_NX_TRANS_COMMITTING));
+		goto retry;
+	}
+	nx_trans->t_state |= APFS_NX_TRANS_FORCE_COMMIT;
+	err = apfs_transaction_commit(sb);
+	if (err)
+		apfs_transaction_abort(sb);
+	return err;
 }
 
 /**
@@ -1327,6 +1388,8 @@ void apfs_transaction_abort(struct super_block *sb)
 	}
 
 	nx_trans->t_state = 0;
+	nx_trans->t_commit_owner = NULL;
+	wake_up_all(&nx_trans->t_commit_wq);
 	nx_trans->t_work_sb = NULL;
 	nx_trans->t_starts_count = 0;
 	nx_trans->t_buffers_count = 0;

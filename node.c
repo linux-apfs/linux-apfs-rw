@@ -58,7 +58,7 @@ void apfs_node_free(struct apfs_node *node)
 		obj->o_bh = NULL;
 	} else if (!obj->ephemeral) {
 		/* Ephemeral data always remains in memory */
-		kfree(obj->data);
+		apfs_kfree_sensitive(obj->data);
 	}
 	obj->data = NULL;
 
@@ -135,13 +135,13 @@ struct apfs_node *apfs_read_node(struct super_block *sb, u64 oid, u32 storage,
 				err = apfs_decrypt_buf(&sbi->s_crypto, dec_buf, sb->s_blocksize,
 						       bno << (sb->s_blocksize_bits - APFS_CRYPTO_SECTOR_SHIFT));
 				if (err) {
-					kfree(dec_buf);
+					apfs_kfree_sensitive(dec_buf);
 					return ERR_PTR(err);
 				}
 				if (!apfs_multiblock_verify_csum(dec_buf, sb->s_blocksize)) {
 					apfs_err(sb, "checksum failed after decrypting node in block 0x%llx",
 						 (unsigned long long)bno);
-					kfree(dec_buf);
+					apfs_kfree_sensitive(dec_buf);
 					return ERR_PTR(-EFSBADCRC);
 				}
 			}
@@ -191,7 +191,7 @@ struct apfs_node *apfs_read_node(struct super_block *sb, u64 oid, u32 storage,
 	node = kmalloc(sizeof(*node), GFP_KERNEL);
 	if (!node) {
 		brelse(bh);
-		kfree(dec_buf);
+		apfs_kfree_sensitive(dec_buf);
 		return ERR_PTR(-ENOMEM);
 	}
 
@@ -577,6 +577,8 @@ int apfs_delete_node(struct apfs_node *node, int type)
 		le64_add_cpu(&vsb_raw->apfs_total_blocks_freed, 1);
 		return 0;
 	case APFS_QUERY_FREE_QUEUE:
+		if (nxi->nx_eph_count <= 0)
+			return -EFSCORRUPTED;
 		eph_info_end = &nxi->nx_eph_list[nxi->nx_eph_count];
 		eph_info = apfs_ephemeral_object_lookup(sb, node->object.oid);
 		if (IS_ERR(eph_info)) {
@@ -586,7 +588,7 @@ int apfs_delete_node(struct apfs_node *node, int type)
 		kfree(eph_info->object);
 		eph_info->object = NULL;
 		memmove(eph_info, eph_info + 1, (char *)eph_info_end - (char *)(eph_info + 1));
-		eph_info_end->object = NULL;
+		(eph_info_end - 1)->object = NULL;
 		--nxi->nx_eph_count;
 		return 0;
 	default:
@@ -1133,6 +1135,16 @@ static int apfs_btree_inc_height(struct apfs_query *query)
 	new_node->flags = root->flags & ~APFS_BTNODE_ROOT;
 	new_node->tree_type = root->tree_type;
 
+	if (root->free < sizeof(root_raw->btn_o) ||
+	    root->free > sb->s_blocksize ||
+	    root->val > sb->s_blocksize - sizeof(*info) ||
+	    root->val < root->free) {
+		apfs_err(sb, "corrupt root node bounds (free=%u val=%u)",
+			 root->free, root->val);
+		apfs_node_free(new_node);
+		return -EFSCORRUPTED;
+	}
+
 	/* Move all records into the child node; get rid of the info footer */
 	new_node->records = root->records;
 	new_node->key = root->key;
@@ -1171,6 +1183,15 @@ static int apfs_btree_inc_height(struct apfs_query *query)
 	}
 	root->key = sizeof(*root_raw) +
 		    apfs_node_min_table_size(sb, root->tree_type, root->flags & ~APFS_BTNODE_LEAF);
+	if (root_query->key_off < sizeof(*root_raw) ||
+	    root_query->key_len > sb->s_blocksize ||
+	    root_query->key_off > sb->s_blocksize - root_query->key_len ||
+	    root->key > sb->s_blocksize - sizeof(*info) - sizeof(*raw_oid) ||
+	    root_query->key_len > sb->s_blocksize - sizeof(*info) - sizeof(*raw_oid) - root->key) {
+		apfs_err(sb, "root key out of bounds (off=%d len=%d)",
+			 root_query->key_off, root_query->key_len);
+		return -EFSCORRUPTED;
+	}
 	memmove((void *)root_raw + root->key,
 		(void *)root_raw + root_query->key_off, root_query->key_len);
 	root_query->key_off = root->key;

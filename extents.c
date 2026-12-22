@@ -1226,7 +1226,7 @@ out:
  *
  * Returns 0 on success, or a negative error code in case of failure.
  */
-static int apfs_zero_dstream_tail(struct apfs_dstream_info *dstream)
+int apfs_zero_dstream_tail(struct apfs_dstream_info *dstream)
 {
 	struct super_block *sb = dstream->ds_sb;
 	struct inode *inode = NULL;
@@ -1244,6 +1244,10 @@ static int apfs_zero_dstream_tail(struct apfs_dstream_info *dstream)
 	if (valid_length == 0)
 		return 0;
 
+	if (dstream->ds_zeroed_xid == APFS_NXI(sb)->nx_xid &&
+	    dstream->ds_zeroed_size == dstream->ds_size)
+		return 0;
+
 	inode = dstream->ds_inode;
 	if (!inode) {
 		/* This should never happen, but be safe */
@@ -1252,10 +1256,15 @@ static int apfs_zero_dstream_tail(struct apfs_dstream_info *dstream)
 	}
 
 	/* This will take care of the CoW and zeroing */
-	err = __apfs_write_begin(NULL, inode->i_mapping, inode->i_size, 0, 0, &page, &fsdata);
+	err = __apfs_write_begin(NULL, inode->i_mapping, dstream->ds_size, 0, 0, &page, &fsdata);
 	if (err)
 		return err;
-	return __apfs_write_end(NULL, inode->i_mapping, inode->i_size, 0, 0, page, fsdata);
+	err = __apfs_write_end(NULL, inode->i_mapping, dstream->ds_size, 0, 0, page, fsdata);
+	if (err < 0)
+		return err;
+	dstream->ds_zeroed_xid = APFS_NXI(sb)->nx_xid;
+	dstream->ds_zeroed_size = dstream->ds_size;
+	return 0;
 }
 
 /**
@@ -1649,7 +1658,8 @@ int apfs_truncate(struct apfs_dstream_info *dstream, loff_t new_size)
 
 	err = apfs_zero_dstream_tail(dstream);
 	if (err) {
-		apfs_err(sb, "failed to zero tail for dstream 0x%llx", dstream->ds_id);
+		if (err != -EAGAIN)
+			apfs_err(sb, "failed to zero tail for dstream 0x%llx", dstream->ds_id);
 		return err;
 	}
 	new_blks = apfs_size_to_blocks(sb, new_size);
@@ -1829,6 +1839,26 @@ int apfs_clone_file_range(struct file *src_file, loff_t off, struct file *dst_fi
 		goto out_unlock;
 	}
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)
+	{
+		loff_t remap_len = 0;
+
+		err = generic_remap_file_range_prep(src_file, off, dst_file,
+						    destoff, &remap_len,
+						    remap_flags);
+		if (err < 0)
+			goto out_unlock;
+	}
+#else
+	if (IS_IMMUTABLE(dst_inode) || IS_APPEND(dst_inode)) {
+		err = -EPERM;
+		goto out_unlock;
+	}
+	err = file_remove_privs(dst_file);
+	if (err)
+		goto out_unlock;
+#endif
+
 	err = apfs_transaction_start(sb, APFS_TRANS_REG);
 	if (err)
 		goto out_unlock;
@@ -1856,8 +1886,6 @@ int apfs_clone_file_range(struct file *src_file, loff_t off, struct file *dst_fi
 #endif
 	dst_inode->i_size = src_inode->i_size;
 	dst_ai->i_key_class = src_ai->i_key_class;
-	dst_ai->i_int_flags = src_ai->i_int_flags;
-	dst_ai->i_bsd_flags = src_ai->i_bsd_flags;
 	dst_ai->i_has_dstream = true;
 
 	dst_ds->ds_sb = src_ds->ds_sb;
@@ -1870,6 +1898,8 @@ int apfs_clone_file_range(struct file *src_file, loff_t off, struct file *dst_fi
 	dst_ds->ds_shared = true;
 
 	dst_ai->i_int_flags |= APFS_INODE_WAS_EVER_CLONED | APFS_INODE_WAS_CLONED;
+	if (src_ai->i_int_flags & APFS_INODE_HAS_UNCOMPRESSED_SIZE)
+		dst_ai->i_int_flags |= APFS_INODE_HAS_UNCOMPRESSED_SIZE;
 	src_ai->i_int_flags |= APFS_INODE_WAS_EVER_CLONED;
 
 	/*

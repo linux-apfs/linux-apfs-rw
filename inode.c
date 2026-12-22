@@ -77,19 +77,21 @@ static int __apfs_read_encrypted_block(struct inode *inode,
 	struct apfs_dstream_info *dstream = &APFS_I(inode)->i_dstream;
 	unsigned int blocksize = sb->s_blocksize;
 	unsigned int blkbits = sb->s_blocksize_bits;
-	u64 ds_blocks = dstream->ds_size ?
-		((dstream->ds_size - 1) >> blkbits) + 1 : 0;
+	u64 ds_size, ds_blocks;
 	struct buffer_head *bh;
 	u64 bno = 0, crypto_blk = 0;
 	int err;
 
+	if (!locked)
+		down_read(&nxi->nx_big_sem);
+	ds_size = dstream->ds_size;
+	ds_blocks = ds_size ? ((ds_size - 1) >> blkbits) + 1 : 0;
 	if (dsblock >= ds_blocks) {
+		if (!locked)
+			up_read(&nxi->nx_big_sem);
 		apfs_zero_page_range(page, page_off, blocksize);
 		return 0;
 	}
-
-	if (!locked)
-		down_read(&nxi->nx_big_sem);
 	err = apfs_logic_to_phys_bno_crypto(dstream, dsblock, &bno,
 					    &crypto_blk);
 	if (!locked)
@@ -120,8 +122,8 @@ static int __apfs_read_encrypted_block(struct inode *inode,
 		}
 	}
 
-	if (((u64)(dsblock + 1) << blkbits) > dstream->ds_size) {
-		unsigned int valid = dstream->ds_size - ((u64)dsblock << blkbits);
+	if (((u64)(dsblock + 1) << blkbits) > ds_size) {
+		unsigned int valid = ds_size - ((u64)dsblock << blkbits);
 
 		if (valid < blocksize)
 			apfs_zero_page_range(page, page_off + valid, blocksize - valid);
@@ -425,7 +427,8 @@ int apfs_dstream_adj_refcnt(struct apfs_dstream_info *dstream, u32 delta)
 	u32 refcnt;
 	int ret;
 
-	ASSERT(APFS_I(dstream->ds_inode)->i_has_dstream);
+	if (dstream->ds_inode)
+		ASSERT(APFS_I(dstream->ds_inode)->i_has_dstream);
 
 	query = apfs_alloc_query(sbi->s_cat_root, NULL /* parent */);
 	if (!query)
@@ -716,16 +719,74 @@ out:
 	return ret;
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-int __apfs_write_begin(const struct kiocb *file, struct address_space *mapping, loff_t pos, unsigned int len, unsigned int flags, struct page **pagep, void **fsdata)
+static struct page *apfs_try_grab_page_write_begin(struct address_space *mapping,
+						   pgoff_t index)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+	struct folio *folio;
+
+	folio = __filemap_get_folio(mapping, index,
+				    FGP_LOCK | FGP_WRITE | FGP_CREAT |
+				    FGP_NOFS | FGP_NOWAIT,
+				    mapping_gfp_mask(mapping));
+	if (IS_ERR(folio))
+		return ERR_CAST(folio);
+	return &folio->page;
 #else
-int __apfs_write_begin(struct file *file, struct address_space *mapping, loff_t pos, unsigned int len, unsigned int flags, struct page **pagep, void **fsdata)
+	struct page *page;
+
+	page = find_get_page(mapping, index);
+	if (page) {
+		if (!trylock_page(page)) {
+			put_page(page);
+			return ERR_PTR(-EAGAIN);
+		}
+		if (unlikely(page->mapping != mapping || page->index != index)) {
+			unlock_page(page);
+			put_page(page);
+			return ERR_PTR(-EAGAIN);
+		}
+		return page;
+	}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0)
+	page = pagecache_get_page(mapping, index,
+				  FGP_LOCK | FGP_WRITE | FGP_CREAT |
+				  FGP_NOFS | FGP_NOWAIT,
+				  mapping_gfp_mask(mapping));
+	return page ? page : ERR_PTR(-EAGAIN);
+#else
+	page = grab_cache_page_write_begin(mapping, index, AOP_FLAG_NOFS);
+	return page ? page : ERR_PTR(-ENOMEM);
 #endif
+#endif
+}
+
+static int apfs_wait_page_unlocked(struct address_space *mapping, pgoff_t index)
+{
+	struct page *page;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0) || RHEL_VERSION_GE(9, 3)
+	unsigned int nofs = memalloc_nofs_save();
+
+	page = grab_cache_page_write_begin(mapping, index);
+	memalloc_nofs_restore(nofs);
+#else
+	page = grab_cache_page_write_begin(mapping, index, AOP_FLAG_NOFS);
+#endif
+	if (!page)
+		return -ENOMEM;
+	unlock_page(page);
+	put_page(page);
+	return 0;
+}
+
+static int __apfs_write_begin_page(struct address_space *mapping,
+				   struct page *page,
+				   loff_t pos, unsigned int len)
 {
 	struct inode *inode = mapping->host;
 	struct apfs_dstream_info *dstream = &APFS_I(inode)->i_dstream;
 	struct super_block *sb = inode->i_sb;
-	struct page *page;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
 	struct folio *folio;
 #endif
@@ -752,15 +813,6 @@ int __apfs_write_begin(struct file *file, struct address_space *mapping, loff_t 
 		}
 	}
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0) || RHEL_VERSION_GE(9, 3)
-	flags = memalloc_nofs_save();
-	page = grab_cache_page_write_begin(mapping, index);
-	memalloc_nofs_restore(flags);
-#else
-	page = grab_cache_page_write_begin(mapping, index, flags | AOP_FLAG_NOFS);
-#endif
-	if (!page)
-		return -ENOMEM;
 	if (!page_has_buffers(page)) {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0)
 		create_empty_buffers(page, sb->s_blocksize, 0);
@@ -799,7 +851,7 @@ int __apfs_write_begin(struct file *file, struct address_space *mapping, loff_t 
 					if (err) {
 						apfs_err(sb, "failed to read encrypted block for ino 0x%llx",
 							 apfs_ino(inode));
-						goto out_put_page;
+						return err;
 					}
 					flush_dcache_page(page);
 					set_buffer_uptodate(bh);
@@ -812,7 +864,7 @@ int __apfs_write_begin(struct file *file, struct address_space *mapping, loff_t 
 						       false /* create */);
 				if (err) {
 					apfs_err(sb, "failed to map block for ino 0x%llx", apfs_ino(inode));
-					goto out_put_page;
+					return err;
 				}
 			}
 			if (buffer_mapped(bh) && !buffer_uptodate(bh)) {
@@ -825,8 +877,7 @@ int __apfs_write_begin(struct file *file, struct address_space *mapping, loff_t 
 					wait_on_buffer(bh);
 					if (!buffer_uptodate(bh)) {
 						apfs_err(sb, "failed to read block for ino 0x%llx", apfs_ino(inode));
-						err = -EIO;
-						goto out_put_page;
+						return -EIO;
 					}
 				}
 			}
@@ -839,18 +890,34 @@ int __apfs_write_begin(struct file *file, struct address_space *mapping, loff_t 
 #else
 	err = __block_write_begin(page, pos, len, apfs_get_new_block);
 #endif
-	if (err) {
+	if (err)
 		apfs_err(sb, "CoW failed in inode 0x%llx", apfs_ino(inode));
-		goto out_put_page;
+	return err;
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
+int __apfs_write_begin(const struct kiocb *file, struct address_space *mapping, loff_t pos, unsigned int len, unsigned int flags, struct page **pagep, void **fsdata)
+#else
+int __apfs_write_begin(struct file *file, struct address_space *mapping, loff_t pos, unsigned int len, unsigned int flags, struct page **pagep, void **fsdata)
+#endif
+{
+	struct page *page;
+	pgoff_t index = pos >> PAGE_SHIFT;
+	int err;
+
+	page = apfs_try_grab_page_write_begin(mapping, index);
+	if (IS_ERR(page))
+		return PTR_ERR(page);
+
+	err = __apfs_write_begin_page(mapping, page, pos, len);
+	if (err) {
+		unlock_page(page);
+		put_page(page);
+		return err;
 	}
 
 	*pagep = page;
 	return 0;
-
-out_put_page:
-	unlock_page(page);
-	put_page(page);
-	return err;
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
@@ -873,27 +940,69 @@ static int apfs_write_begin(struct file *file, struct address_space *mapping,
 {
 	struct inode *inode = mapping->host;
 	struct super_block *sb = inode->i_sb;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
 	struct page *page = NULL;
-	struct page **pagep = &page;
-#endif
+	pgoff_t index = pos >> PAGE_SHIFT;
 	int err;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0) || RHEL_VERSION_GE(9, 3)
-	unsigned int flags = 0;
-#endif
 
 	if (unlikely(pos >= APFS_MAX_FILE_SIZE))
 		return -EFBIG;
 
+retry:
 	err = apfs_transaction_start(sb, APFS_TRANS_REG);
 	if (err)
 		return err;
 
-	err = __apfs_write_begin(file, mapping, pos, len, flags, pagep, fsdata);
-	if (err)
+	{
+		struct apfs_dstream_info *dstream = &APFS_I(inode)->i_dstream;
+		u64 ds_blks = dstream->ds_size ?
+			((dstream->ds_size - 1) >> sb->s_blocksize_bits) + 1 : 0;
+
+		if ((u64)(pos >> sb->s_blocksize_bits) >= ds_blks) {
+			err = apfs_zero_dstream_tail(dstream);
+			if (err == -EAGAIN) {
+				pgoff_t tail_index = dstream->ds_size >> PAGE_SHIFT;
+
+				APFS_NXI(sb)->nx_transaction.t_state |= APFS_NX_TRANS_DEFER_COMMIT;
+				err = apfs_transaction_commit(sb);
+				if (err)
+					goto fail;
+				err = apfs_wait_page_unlocked(mapping, tail_index);
+				if (err)
+					return err;
+				goto retry;
+			}
+			if (err)
+				goto fail;
+		}
+	}
+
+	page = apfs_try_grab_page_write_begin(mapping, index);
+	if (IS_ERR(page)) {
+		err = PTR_ERR(page);
+		if (err == -EAGAIN) {
+			/* Contended folio: drop nx_big_sem and wait outside lock */
+			APFS_NXI(sb)->nx_transaction.t_state |= APFS_NX_TRANS_DEFER_COMMIT;
+			err = apfs_transaction_commit(sb);
+			if (err)
+				goto fail;
+			err = apfs_wait_page_unlocked(mapping, index);
+			if (err)
+				return err;
+			goto retry;
+		}
 		goto fail;
+	}
+
+	err = __apfs_write_begin_page(mapping, page, pos, len);
+	if (err) {
+		unlock_page(page);
+		put_page(page);
+		goto fail;
+	}
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
 	*foliop = page_folio(page);
+#else
+	*pagep = page;
 #endif
 	return 0;
 
@@ -2089,7 +2198,7 @@ fail:
  * be -ENODATA if there are no more orphan files or -EAGAIN if a file could not
  * be deleted in full.
  */
-static int apfs_clean_any_orphan(struct super_block *sb)
+static int apfs_clean_any_orphan(struct super_block *sb, int *skip)
 {
 	struct apfs_nxsb_info *nxi = APFS_NXI(sb);
 	struct inode *inode = NULL;
@@ -2097,7 +2206,7 @@ static int apfs_clean_any_orphan(struct super_block *sb)
 	u64 ino;
 
 	down_read(&nxi->nx_big_sem);
-	err = apfs_any_orphan_ino(sb, &ino);
+	err = apfs_any_orphan_ino(sb, &ino, *skip);
 	up_read(&nxi->nx_big_sem);
 	if (err) {
 		if (err == -ENODATA)
@@ -2121,8 +2230,11 @@ static int apfs_clean_any_orphan(struct super_block *sb)
 		return 0;
 	}
 
-	if (atomic_read(&inode->i_count) > 1)
-		goto out;
+	if (atomic_read(&inode->i_count) > 1) {
+		(*skip)++;
+		iput(inode);
+		return -EBUSY;
+	}
 	err = apfs_clean_single_orphan(inode);
 	if (err && err != -EAGAIN) {
 		apfs_err(sb, "failed to clean orphan 0x%llx", ino);
@@ -2168,26 +2280,38 @@ void apfs_schedule_orphan_cleanup(struct super_block *sb)
 static int apfs_clean_orphans(struct super_block *sb)
 {
 	struct apfs_sb_info *sbi = APFS_SB(sb);
-	int ret, i;
+	int skip = 0, cleaned = 0, skipped = 0;
+	bool more = false;
+	int ret;
 
-	for (i = 0; i < 100; ++i) {
-		ret = apfs_clean_any_orphan(sb);
-		if (ret == 0)
+	while (cleaned < 100 && skipped < 1024) {
+		ret = apfs_clean_any_orphan(sb, &skip);
+		if (ret == 0) {
+			cleaned++;
 			continue;
+		}
+		if (ret == -EBUSY) {
+			skipped++;
+			cond_resched();
+			continue;
+		}
 		if (ret == -ENODATA)
 			return 0;
-		if (ret == -EAGAIN)
+		if (ret == -EAGAIN) {
+			more = true;
 			break;
+		}
 		apfs_err(sb, "failed to delete an orphan file");
 		atomic_set(&sbi->s_orphan_cleanup_err, ret);
 		return ret;
 	}
 
 	/*
-	 * If a file is too big, or if there are too many files, take a break
-	 * and continue later.
+	 * Only reschedule when progress was made or a large orphan hit -EAGAIN;
+	 * evict_inode() will reschedule when open orphans are closed.
 	 */
-	apfs_schedule_orphan_cleanup(sb);
+	if (cleaned > 0 || more)
+		apfs_schedule_orphan_cleanup(sb);
 	return 0;
 }
 
@@ -2402,7 +2526,7 @@ static int apfs_setsize(struct inode *inode, loff_t new_size)
 	struct apfs_dstream_info *dstream = &APFS_I(inode)->i_dstream;
 	int err;
 
-	if (new_size == inode->i_size)
+	if (new_size == dstream->ds_size)
 		return 0;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
 	inode->i_mtime = inode->i_ctime = current_time(inode);
@@ -2418,15 +2542,16 @@ static int apfs_setsize(struct inode *inode, loff_t new_size)
 		return err;
 	}
 
-	/* Must be called before i_size is changed */
+	/* Must be called before ds_size is changed */
 	err = apfs_truncate(dstream, new_size);
 	if (err) {
-		apfs_err(sb, "truncation failed for ino 0x%llx", apfs_ino(inode));
+		if (err != -EAGAIN)
+			apfs_err(sb, "truncation failed for ino 0x%llx", apfs_ino(inode));
 		return err;
 	}
 
-	truncate_setsize(inode, new_size);
-	dstream->ds_size = i_size_read(inode);
+	i_size_write(inode, new_size);
+	dstream->ds_size = new_size;
 	return 0;
 }
 
@@ -2444,15 +2569,19 @@ int apfs_setattr(CONST_7_4 struct mnt_idmap *idmap,
 	struct super_block *sb = inode->i_sb;
 	bool resizing = S_ISREG(inode->i_mode) && (iattr->ia_valid & ATTR_SIZE);
 	bool shrinking = false;
+	loff_t old_size = i_size_read(inode);
+	loff_t new_size = iattr->ia_size;
 	int err;
 
+	if (resizing && sb_rdonly(sb))
+		return -EROFS;
 	if (resizing && (APFS_I(inode)->i_bsd_flags & APFS_INOBSD_COMPRESSED)) {
 		apfs_warn(sb, "resizing compressed files is not supported");
 		return -EOPNOTSUPP;
 	}
-	if (resizing && iattr->ia_size > APFS_MAX_FILE_SIZE)
+	if (resizing && new_size > APFS_MAX_FILE_SIZE)
 		return -EFBIG;
-	if (resizing && iattr->ia_size < inode->i_size)
+	if (resizing && new_size < old_size)
 		shrinking = true;
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 12, 0)
@@ -2465,14 +2594,48 @@ int apfs_setattr(CONST_7_4 struct mnt_idmap *idmap,
 	if (err)
 		return err;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+	if (resizing)
+		filemap_invalidate_lock(inode->i_mapping);
+#endif
+
+	/*
+	 * Drop truncated folios before acquiring nx_big_sem so folio locking
+	 * never inverts against read_folio()/readahead().
+	 */
+	if (resizing && shrinking)
+		truncate_setsize(inode, new_size);
+
 	/* TODO: figure out why ->write_inode() isn't firing */
+retry:
 	err = apfs_transaction_start(sb, shrinking ? APFS_TRANS_DEL : APFS_TRANS_REG);
-	if (err)
+	if (err) {
+		if (resizing && shrinking)
+			i_size_write(inode, old_size);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+		if (resizing)
+			filemap_invalidate_unlock(inode->i_mapping);
+#endif
 		return err;
+	}
 	apfs_inode_join_transaction(sb, inode);
 
 	if (resizing) {
-		err = apfs_setsize(inode, iattr->ia_size);
+		err = apfs_setsize(inode, new_size);
+		if (err == -EAGAIN) {
+			APFS_NXI(sb)->nx_transaction.t_state |= APFS_NX_TRANS_DEFER_COMMIT;
+			err = apfs_transaction_commit(sb);
+			if (err)
+				goto fail;
+			err = apfs_wait_page_unlocked(inode->i_mapping, old_size >> PAGE_SHIFT);
+			if (err) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+				filemap_invalidate_unlock(inode->i_mapping);
+#endif
+				return err;
+			}
+			goto retry;
+		}
 		if (err) {
 			apfs_err(sb, "setsize failed for ino 0x%llx", apfs_ino(inode));
 			goto fail;
@@ -2491,10 +2654,22 @@ int apfs_setattr(CONST_7_4 struct mnt_idmap *idmap,
 	err = apfs_transaction_commit(sb);
 	if (err)
 		goto fail;
+	if (resizing && new_size > old_size)
+		pagecache_isize_extended(inode, old_size, new_size);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+	if (resizing)
+		filemap_invalidate_unlock(inode->i_mapping);
+#endif
 	return 0;
 
 fail:
 	apfs_transaction_abort(sb);
+	if (resizing && shrinking)
+		i_size_write(inode, APFS_I(inode)->i_dstream.ds_size);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+	if (resizing)
+		filemap_invalidate_unlock(inode->i_mapping);
+#endif
 	return err;
 }
 

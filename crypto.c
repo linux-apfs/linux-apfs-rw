@@ -172,8 +172,8 @@ static int apfs_crypt_buf(struct apfs_crypto_ctx *ctx,
 	bool is_vmalloc;
 	int err = 0;
 
-	if (!ctx || !ctx->enabled)
-		return 0;
+	if (WARN_ON_ONCE(!ctx || !ctx->enabled))
+		return -ENOKEY;
 
 	if (WARN_ON_ONCE(!ctx->xts_tfm || !buf))
 		return -EINVAL;
@@ -251,8 +251,8 @@ int apfs_decrypt_page_range(struct apfs_crypto_ctx *ctx,
 	unsigned int off;
 	int err = 0;
 
-	if (!ctx || !ctx->enabled)
-		return 0;
+	if (WARN_ON_ONCE(!ctx || !ctx->enabled))
+		return -ENOKEY;
 
 	if (WARN_ON_ONCE(!ctx->xts_tfm || !page))
 		return -EINVAL;

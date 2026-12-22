@@ -540,9 +540,15 @@ int apfs_btree_query(struct super_block *sb, struct apfs_query **query)
 	struct apfs_query *parent;
 	u64 child_id;
 	u32 storage = apfs_query_storage(*query);
+	int visits = 0;
 	int err;
 
 next_node:
+	if (++visits > 4096) {
+		apfs_err(sb, "btree query exceeded visit limit");
+		err = -EFSCORRUPTED;
+		goto fail;
+	}
 	if ((*query)->depth >= 12) {
 		/*
 		 * We need a maximum depth for the tree so we can't loop
@@ -601,8 +607,27 @@ next_node:
 		goto fail;
 	}
 
-	if (node->object.oid != child_id)
-		apfs_debug(sb, "corrupt b-tree");
+	if (node->object.oid != child_id ||
+	    node->tree_type != (*query)->node->tree_type) {
+		apfs_err(sb, "corrupt b-tree child node 0x%llx", child_id);
+		apfs_node_free(node);
+		err = -EFSCORRUPTED;
+		goto fail;
+	}
+	{
+		struct apfs_btree_node_phys *p_raw = (void *)(*query)->node->object.data;
+		struct apfs_btree_node_phys *c_raw = (void *)node->object.data;
+		u16 p_level = le16_to_cpu(p_raw->btn_level);
+		u16 c_level = le16_to_cpu(c_raw->btn_level);
+
+		if (p_level == 0 || c_level != p_level - 1) {
+			apfs_err(sb, "bad b-tree level transition %u -> %u",
+				 p_level, c_level);
+			apfs_node_free(node);
+			err = -EFSCORRUPTED;
+			goto fail;
+		}
+	}
 
 	/*
 	 * Remember the parent node and index in case the search needs
@@ -782,6 +807,13 @@ static int apfs_query_refresh(struct apfs_query *old_query, struct apfs_node *ro
 	}
 	err = 0;
 
+	if (old_query->node->object.oid != new_query->node->object.oid) {
+		apfs_err(sb, "query refresh resolved to different node (0x%llx vs 0x%llx)",
+			 old_query->node->object.oid, new_query->node->object.oid);
+		err = -EFSCORRUPTED;
+		goto fail;
+	}
+
 	/* Replace the parent of the original query with the new valid one */
 	apfs_free_query(old_query->parent);
 	old_query->parent = new_query->parent;
@@ -791,7 +823,6 @@ static int apfs_query_refresh(struct apfs_query *old_query, struct apfs_node *ro
 	 * The records may have moved around so update this too. TODO: rework
 	 * the query struct so this stuff is not needed.
 	 */
-	ASSERT(old_query->node->object.oid == new_query->node->object.oid);
 	old_query->index = new_query->index;
 	old_query->key_off = new_query->key_off;
 	old_query->key_len = new_query->key_len;

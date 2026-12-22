@@ -231,12 +231,20 @@ struct apfs_nx_transaction {
 
 	struct delayed_work t_work;	/* Work task for transaction commits */
 	struct super_block *t_work_sb;	/* sb that last queued a commit */
+	wait_queue_head_t t_commit_wq;	/* Waiters for an in-flight commit */
+	struct task_struct *t_commit_owner; /* Task currently flushing inodes */
 
 	struct list_head t_inodes;	/* List of inodes in the transaction */
 	struct list_head t_buffers;	/* List of buffers in the transaction */
 	size_t t_buffers_count;		/* Count of items on the list */
 	int t_starts_count;		/* Count of starts for transaction */
 };
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+#define apfs_kfree_sensitive(p) kzfree(p)
+#else
+#define apfs_kfree_sensitive(p) kfree_sensitive(p)
+#endif
 
 /* State bits for buffer heads in a transaction */
 #define BH_TRANS	BH_PrivateStart		/* Attached to a transaction */
@@ -836,6 +844,8 @@ struct apfs_dstream_info {
 	bool			ds_ext_dirty;	/* Is ds_cached_ext dirty? */
 	spinlock_t		ds_ext_lock;	/* Protects ds_cached_ext */
 	bool			ds_shared;	/* Has multiple references? */
+	u64			ds_zeroed_xid;	/* XID of last tail zeroing */
+	u64			ds_zeroed_size;	/* Size at last tail zeroing */
 };
 
 /**
@@ -1054,7 +1064,7 @@ extern int apfs_link(struct dentry *old_dentry, struct inode *dir,
 extern int apfs_unlink(struct inode *dir, struct dentry *dentry);
 extern int apfs_rmdir(struct inode *dir, struct dentry *dentry);
 extern int apfs_delete_orphan_link(struct inode *inode);
-extern int apfs_any_orphan_ino(struct super_block *sb, u64 *ino_p);
+extern int apfs_any_orphan_ino(struct super_block *sb, u64 *ino_p, int skip);
 
 /* extents.c */
 extern int apfs_extent_from_query(struct apfs_query *query,
@@ -1069,6 +1079,7 @@ extern int apfs_flush_extent_cache(struct apfs_dstream_info *dstream);
 extern int apfs_dstream_get_new_bno(struct apfs_dstream_info *dstream, u64 dsblock, u64 *bno);
 extern int apfs_get_new_block(struct inode *inode, sector_t iblock,
 			      struct buffer_head *bh_result, int create);
+extern int apfs_zero_dstream_tail(struct apfs_dstream_info *dstream);
 extern int apfs_truncate(struct apfs_dstream_info *dstream, loff_t new_size);
 extern int apfs_inode_delete_front(struct inode *inode);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)
@@ -1233,6 +1244,7 @@ extern void apfs_transaction_mark_encrypt(struct super_block *sb,
 					  struct buffer_head *bh);
 void apfs_transaction_abort(struct super_block *sb);
 extern int apfs_transaction_force_ro(struct super_block *sb);
+extern int apfs_transaction_sync(struct super_block *sb);
 extern int apfs_transaction_flush_all_inodes(struct super_block *sb);
 extern int apfs_read_ephemeral_objects(struct super_block *sb);
 
