@@ -42,26 +42,55 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 	sb_start_pagefault(inode->i_sb);
 	file_update_time(vma->vm_file);
 
+retry:
 	err = apfs_transaction_start(sb, APFS_TRANS_REG);
 	if (err)
 		goto out;
+
+	if (!trylock_page(page)) {
+		APFS_NXI(sb)->nx_transaction.t_state |= APFS_NX_TRANS_DEFER_COMMIT;
+		err = apfs_transaction_commit(sb);
+		if (err) {
+			apfs_transaction_abort(sb);
+			goto out;
+		}
+		lock_page(page);
+		unlock_page(page);
+		goto retry;
+	}
+
+	if (page->mapping != inode->i_mapping) {
+		unlock_page(page);
+		ret = VM_FAULT_NOPAGE;
+		APFS_NXI(sb)->nx_transaction.t_state |= APFS_NX_TRANS_DEFER_COMMIT;
+		err = apfs_transaction_commit(sb);
+		if (err)
+			apfs_transaction_abort(sb);
+		goto out;
+	}
+	wait_for_stable_page(page);
+
+	size = i_size_read(inode);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+	if (((loff_t)page_folio(page)->index << PAGE_SHIFT) >= size) {
+#else
+	if (((loff_t)page->index << PAGE_SHIFT) >= size) {
+#endif
+		unlock_page(page);
+		ret = VM_FAULT_SIGBUS;
+		APFS_NXI(sb)->nx_transaction.t_state |= APFS_NX_TRANS_DEFER_COMMIT;
+		err = apfs_transaction_commit(sb);
+		if (err)
+			apfs_transaction_abort(sb);
+		goto out;
+	}
+
 	apfs_inode_join_transaction(sb, inode);
 
 	err = apfs_inode_create_exclusive_dstream(inode);
 	if (err) {
 		apfs_err(sb, "dstream creation failed for ino 0x%llx", apfs_ino(inode));
-		goto out_abort;
-	}
-
-	lock_page(page);
-	wait_for_stable_page(page);
-	if (page->mapping != inode->i_mapping) {
-		unlock_page(page);
-		ret = VM_FAULT_NOPAGE;
-		err = apfs_transaction_commit(sb);
-		if (err)
-			apfs_transaction_abort(sb);
-		goto out;
+		goto out_unlock;
 	}
 
 	if (!page_has_buffers(page)) {
@@ -75,7 +104,6 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 #endif
 	}
 
-	size = i_size_read(inode);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
 	if (page_folio(page)->index == size >> PAGE_SHIFT)
 #else
@@ -98,12 +126,19 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 			clear_buffer_mapped(bh);
 		}
 	}
-	unlock_page(page); /* XXX: race? */
 
-	err = block_page_mkwrite(vma, vmf, apfs_get_new_block);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+	err = __block_write_begin(page_folio(page), 0, len, apfs_get_new_block);
+	if (!err)
+		block_commit_write(page_folio(page), 0, len);
+#else
+	err = __block_write_begin(page, 0, len, apfs_get_new_block);
+	if (!err)
+		block_commit_write(page, 0, len);
+#endif
 	if (err) {
 		apfs_err(sb, "mkwrite failed for ino 0x%llx", apfs_ino(inode));
-		goto out_abort;
+		goto out_unlock;
 	}
 	set_page_dirty(page);
 
@@ -117,7 +152,6 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 
 out_unlock:
 	unlock_page(page);
-out_abort:
 	apfs_transaction_abort(sb);
 out:
 	if (err)
