@@ -405,6 +405,60 @@ static int apfs_xattr_osx_get(const struct xattr_handler *handler,
  *
  * Returns 0 on success or a negative error code in case of failure.
  */
+static int apfs_xattr_dstream_release(struct apfs_dstream_info *dstream)
+{
+	struct super_block *sb = dstream->ds_sb;
+	struct apfs_sb_info *sbi = APFS_SB(sb);
+	struct apfs_query *query;
+	struct apfs_dstream_id_val raw_val;
+	u32 refcnt;
+	int ret;
+
+	query = apfs_alloc_query(sbi->s_cat_root, NULL /* parent */);
+	if (!query)
+		return -ENOMEM;
+	apfs_init_dstream_id_key(dstream->ds_id, &query->key);
+	query->flags |= APFS_QUERY_CAT | APFS_QUERY_EXACT;
+
+	ret = apfs_btree_query(sb, &query);
+	if (ret == -ENODATA) {
+		apfs_free_query(query);
+		return apfs_truncate(dstream, 0);
+	}
+	if (ret) {
+		apfs_free_query(query);
+		return ret;
+	}
+	if (query->len != sizeof(raw_val)) {
+		apfs_free_query(query);
+		return -EFSCORRUPTED;
+	}
+	raw_val = *(struct apfs_dstream_id_val *)(query->node->object.data + query->off);
+	refcnt = le32_to_cpu(raw_val.refcnt);
+	if (refcnt > 1) {
+		raw_val.refcnt = cpu_to_le32(refcnt - 1);
+		ret = apfs_btree_replace(query, NULL, 0, &raw_val, sizeof(raw_val));
+		apfs_free_query(query);
+		return ret;
+	}
+	ret = apfs_btree_remove(query);
+	apfs_free_query(query);
+	if (ret)
+		return ret;
+	return apfs_truncate(dstream, 0);
+}
+
+static bool apfs_xattr_is_protected(struct inode *inode, const char *name)
+{
+	if (strcmp(name, APFS_XATTR_NAME_SYMLINK) == 0 ||
+	    strcmp(name, APFS_XATTR_NAME_COMPRESSED) == 0)
+		return true;
+	if ((APFS_I(inode)->i_bsd_flags & APFS_INOBSD_COMPRESSED) &&
+	    strcmp(name, APFS_XATTR_NAME_RSRC_FORK) == 0)
+		return true;
+	return false;
+}
+
 static int apfs_delete_xattr(struct apfs_query *query)
 {
 	struct super_block *sb = query->node->object.sb;
@@ -436,7 +490,7 @@ static int apfs_delete_xattr(struct apfs_query *query)
 		apfs_err(sb, "removal failed");
 		goto fail;
 	}
-	err = apfs_truncate(dstream, 0);
+	err = apfs_xattr_dstream_release(dstream);
 	if (err)
 		apfs_err(sb, "truncation failed for dstream 0x%llx", dstream->ds_id);
 
@@ -720,8 +774,9 @@ static int apfs_xattr_dstream_from_query(struct apfs_query *query, struct apfs_d
  *
  * Returns 0 on success, or a negative error code in case of failure.
  */
-int apfs_xattr_set(struct inode *inode, const char *name, const void *value,
-		   size_t size, int flags)
+static int __apfs_xattr_set(struct inode *inode, const char *name,
+			    const void *value, size_t size, int flags,
+			    bool from_user)
 {
 	struct super_block *sb = inode->i_sb;
 	struct apfs_sb_info *sbi = APFS_SB(sb);
@@ -731,22 +786,15 @@ int apfs_xattr_set(struct inode *inode, const char *name, const void *value,
 	struct apfs_xattr_key *raw_key = NULL;
 	struct apfs_xattr_val *raw_val = NULL;
 	struct apfs_dstream_info *valid_dstream = NULL;
-	struct apfs_dstream_info *bad_dstream = NULL;
+	struct apfs_dstream_info *old_dstream = NULL;
+	bool existed = false;
+	bool need_dstream = false;
+	size_t max_rec_space;
 	int ret, cleanup_err;
 
-	if (size > APFS_XATTR_MAX_EMBEDDED_SIZE) {
-		valid_dstream = apfs_create_xattr_dstream(sb, value, size);
-		if (IS_ERR(valid_dstream)) {
-			apfs_err(sb, "failed to set xattr dstream for ino 0x%llx", apfs_ino(inode));
-			return PTR_ERR(valid_dstream);
-		}
-	}
-
 	query = apfs_alloc_query(sbi->s_cat_root, NULL /* parent */);
-	if (!query) {
-		ret = -ENOMEM;
-		goto done;
-	}
+	if (!query)
+		return -ENOMEM;
 	apfs_init_xattr_key(cnid, name, &query->key);
 	query->flags = APFS_QUERY_CAT | APFS_QUERY_EXACT;
 
@@ -755,24 +803,39 @@ int apfs_xattr_set(struct inode *inode, const char *name, const void *value,
 		if (ret != -ENODATA) {
 			apfs_err(sb, "query failed for id 0x%llx (%s)", cnid, name);
 			goto done;
-		} else if (flags & XATTR_REPLACE) {
-			bad_dstream = valid_dstream;
-			valid_dstream = NULL;
+		}
+		if ((flags & XATTR_REPLACE) || !value)
+			goto done;
+	} else {
+		struct apfs_xattr_val *old_raw;
+
+		existed = true;
+		if (from_user && query->len >= sizeof(*old_raw)) {
+			old_raw = (void *)(query->node->object.data + query->off);
+			if (le16_to_cpu(old_raw->flags) & APFS_XATTR_FILE_SYSTEM_OWNED) {
+				ret = -EPERM;
+				goto done;
+			}
+		}
+		if (flags & XATTR_CREATE) {
+			ret = -EEXIST;
 			goto done;
 		}
-	} else if (flags & XATTR_CREATE) {
-		bad_dstream = valid_dstream;
-		valid_dstream = NULL;
-		ret = -EEXIST;
-		goto done;
-	} else if (!value) {
-		ret = apfs_delete_xattr(query);
-		if (ret)
-			apfs_err(sb, "xattr deletion failed");
-		goto done;
-	} else {
-		/* Remember the old dstream to clean it up later */
-		ret = apfs_xattr_dstream_from_query(query, &bad_dstream);
+		if (!value) {
+			ret = apfs_delete_xattr(query);
+			if (ret) {
+				apfs_err(sb, "xattr deletion failed");
+			} else {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
+				inode->i_ctime = current_time(inode);
+#else
+				inode_set_ctime_current(inode);
+#endif
+				apfs_inode_join_transaction(sb, inode);
+			}
+			goto done;
+		}
+		ret = apfs_xattr_dstream_from_query(query, &old_dstream);
 		if (ret) {
 			apfs_err(sb, "failed to get the old dstream");
 			goto done;
@@ -785,10 +848,48 @@ int apfs_xattr_set(struct inode *inode, const char *name, const void *value,
 		goto done;
 	}
 
-	if (valid_dstream)
+	/*
+	 * Ensure inline key+value fits in even a single-record root leaf node
+	 * (header + btree_info footer + minimum TOC); otherwise store via dstream.
+	 */
+	max_rec_space = sb->s_blocksize - sizeof(struct apfs_btree_node_phys) -
+			sizeof(struct apfs_btree_info) - 128;
+	if (size > APFS_XATTR_MAX_EMBEDDED_SIZE ||
+	    (size_t)key_len + sizeof(struct apfs_xattr_val) + size > max_rec_space)
+		need_dstream = true;
+
+	if (need_dstream) {
+		apfs_free_query(query);
+		query = NULL;
+
+		valid_dstream = apfs_create_xattr_dstream(sb, value, size);
+		if (IS_ERR(valid_dstream)) {
+			ret = PTR_ERR(valid_dstream);
+			valid_dstream = NULL;
+			apfs_err(sb, "failed to set xattr dstream for ino 0x%llx", cnid);
+			goto done;
+		}
+
+		query = apfs_alloc_query(sbi->s_cat_root, NULL /* parent */);
+		if (!query) {
+			ret = -ENOMEM;
+			goto done;
+		}
+		apfs_init_xattr_key(cnid, name, &query->key);
+		query->flags = APFS_QUERY_CAT | APFS_QUERY_EXACT;
+		ret = apfs_btree_query(sb, &query);
+		if (existed && ret) {
+			apfs_err(sb, "xattr vanished during dstream creation");
+			goto done;
+		}
+		if (!existed && ret != -ENODATA) {
+			apfs_err(sb, "re-query failed for id 0x%llx (%s)", cnid, name);
+			goto done;
+		}
 		val_len = apfs_build_dstream_xattr_val(valid_dstream, &raw_val);
-	else
+	} else {
 		val_len = apfs_build_inline_xattr_val(value, size, &raw_val);
+	}
 	if (val_len < 0) {
 		ret = val_len;
 		goto done;
@@ -798,7 +899,7 @@ int apfs_xattr_set(struct inode *inode, const char *name, const void *value,
 	if (strcmp(name, APFS_XATTR_NAME_SYMLINK) == 0)
 		raw_val->flags |= cpu_to_le16(APFS_XATTR_FILE_SYSTEM_OWNED);
 
-	if (ret)
+	if (!existed)
 		ret = apfs_btree_insert(query, raw_key, key_len, raw_val, val_len);
 	else
 		ret = apfs_btree_replace(query, raw_key, key_len, raw_val, val_len);
@@ -807,20 +908,37 @@ int apfs_xattr_set(struct inode *inode, const char *name, const void *value,
 		goto done;
 	}
 
-done:
-	kfree(valid_dstream);
-	if (bad_dstream) {
-		cleanup_err = apfs_truncate(bad_dstream, 0);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
+	inode->i_ctime = current_time(inode);
+#else
+	inode_set_ctime_current(inode);
+#endif
+	apfs_inode_join_transaction(sb, inode);
+
+	/* Release old dstream only after the catalog update succeeded */
+	if (old_dstream) {
+		cleanup_err = apfs_xattr_dstream_release(old_dstream);
 		if (cleanup_err) {
 			ret = cleanup_err;
-			apfs_err(sb, "truncation failed for dstream 0x%llx", bad_dstream->ds_id);
+			apfs_err(sb, "truncation failed for dstream 0x%llx", old_dstream->ds_id);
 		}
-		kfree(bad_dstream);
 	}
+
+done:
+	kfree(old_dstream);
+	if (ret && valid_dstream)
+		apfs_truncate(valid_dstream, 0);
+	kfree(valid_dstream);
 	kfree(raw_val);
 	kfree(raw_key);
 	apfs_free_query(query);
 	return ret;
+}
+
+int apfs_xattr_set(struct inode *inode, const char *name, const void *value,
+		   size_t size, int flags)
+{
+	return __apfs_xattr_set(inode, name, value, size, flags, false);
 }
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 12, 0)
@@ -842,15 +960,20 @@ static int apfs_xattr_osx_set(const struct xattr_handler *handler,
 	struct super_block *sb = inode->i_sb;
 	int err, ret;
 
+	if (apfs_xattr_is_protected(inode, name))
+		return -EPERM;
+
 	ret = apfs_transaction_start(sb, value ? APFS_TRANS_REG : APFS_TRANS_DEL);
 	if (ret)
 		return ret;
 
 	/* Ignore the fake 'osx' prefix */
-	ret = apfs_xattr_set(inode, name, value, size, flags);
+	ret = __apfs_xattr_set(inode, name, value, size, flags, true);
 	if (ret) {
 		/* Don't abort after normal errors requested by the user */
-		if (!(flags & XATTR_REPLACE && ret == -ENODATA) && !(flags & XATTR_CREATE && ret == -EEXIST))
+		if (ret != -EPERM &&
+		    !((flags & XATTR_REPLACE || !value) && ret == -ENODATA) &&
+		    !(flags & XATTR_CREATE && ret == -EEXIST))
 			goto fail;
 	}
 
