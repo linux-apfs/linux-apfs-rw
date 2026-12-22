@@ -181,6 +181,7 @@ struct apfs_spaceman {
 	u64 sm_free_count;		/* Number of free blocks */
 	u32 sm_addr_offset;		/* Offset of cib addresses in @sm_raw */
 	u64 sm_main_fq_nodes;		/* Number of nodes in the main fq */
+	u64 sm_main_fq_recs;		/* Number of records in the main fq */
 
 	/*
 	 * A range of freed blocks not yet put in the free queue. Extend this as
@@ -1080,6 +1081,7 @@ extern int apfs_dstream_get_new_bno(struct apfs_dstream_info *dstream, u64 dsblo
 extern int apfs_get_new_block(struct inode *inode, sector_t iblock,
 			      struct buffer_head *bh_result, int create);
 extern int apfs_zero_dstream_tail(struct apfs_dstream_info *dstream);
+extern int apfs_truncate_may_yield(struct apfs_dstream_info *dstream, loff_t new_size, bool may_yield);
 extern int apfs_truncate(struct apfs_dstream_info *dstream, loff_t new_size);
 extern int apfs_inode_delete_front(struct inode *inode);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)
@@ -1220,6 +1222,7 @@ extern int apfs_read_spaceman(struct super_block *sb);
 extern void apfs_free_spaceman(struct apfs_nxsb_info *nxi);
 extern int apfs_free_queue_insert_nocache(struct super_block *sb, u64 bno, u64 count);
 extern int apfs_free_queue_insert(struct super_block *sb, u64 bno, u64 count);
+extern bool apfs_main_fq_needs_commit(struct super_block *sb);
 extern int apfs_spaceman_allocate_block(struct super_block *sb, u64 *bno, bool backwards);
 extern int apfs_write_ip_bitmaps(struct super_block *sb);
 extern int apfs_spaceman_get_free_blkcnt(struct super_block *sb, u64 *blkcnt);

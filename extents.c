@@ -1528,7 +1528,8 @@ int apfs_get_new_block(struct inode *inode, sector_t iblock,
  * complete the truncation. Returns -EAGAIN in that case, or 0 when the process
  * is complete. Returns other negative error codes in case of failure.
  */
-static int apfs_shrink_dstream_last_extent(struct apfs_dstream_info *dstream, loff_t new_size)
+static int apfs_shrink_dstream_last_extent(struct apfs_dstream_info *dstream,
+					   loff_t new_size, u64 *next_size)
 {
 	struct super_block *sb = dstream->ds_sb;
 	struct apfs_sb_info *sbi = APFS_SB(sb);
@@ -1592,6 +1593,8 @@ static int apfs_shrink_dstream_last_extent(struct apfs_dstream_info *dstream, lo
 			apfs_err(sb, "failed to take crypto id 0x%llx", tail.crypto_id);
 			goto out;
 		}
+		if (next_size)
+			*next_size = tail.logical_addr;
 		ret = tail.logical_addr == new_size ? 0 : -EAGAIN;
 	} else {
 		/*
@@ -1613,28 +1616,42 @@ out:
  * apfs_shrink_dstream - Shrink a data stream's extents to a new length
  * @dstream:	data stream info
  * @new_size:	the new size
+ * @may_yield:	if true, return -EAGAIN when the main free queue nears its limit
  *
  * Returns 0 on success, or a negative error code in case of failure.
  */
-static int apfs_shrink_dstream(struct apfs_dstream_info *dstream, loff_t new_size)
+static int apfs_shrink_dstream(struct apfs_dstream_info *dstream,
+			       loff_t new_size, bool may_yield)
 {
+	struct super_block *sb = dstream->ds_sb;
 	int ret;
 
 	do {
-		ret = apfs_shrink_dstream_last_extent(dstream, new_size);
+		u64 next_size = dstream->ds_size;
+
+		if (may_yield && apfs_main_fq_needs_commit(sb))
+			return -EAGAIN;
+		ret = apfs_shrink_dstream_last_extent(dstream, new_size, &next_size);
+		if (ret == -EAGAIN && may_yield) {
+			dstream->ds_size = next_size;
+			if (apfs_main_fq_needs_commit(sb))
+				return -EAGAIN;
+		}
 	} while (ret == -EAGAIN);
 
 	return ret;
 }
 
 /**
- * apfs_truncate - Truncate a data stream's content
+ * apfs_truncate_may_yield - Truncate a data stream's content
  * @dstream:	data stream info
  * @new_size:	the new size
+ * @may_yield:	if true, shrinking may yield -EAGAIN to flush the free queue
  *
  * Returns 0 on success, or a negative error code in case of failure.
  */
-int apfs_truncate(struct apfs_dstream_info *dstream, loff_t new_size)
+int apfs_truncate_may_yield(struct apfs_dstream_info *dstream,
+			    loff_t new_size, bool may_yield)
 {
 	struct super_block *sb = dstream->ds_sb;
 	u64 old_blks, new_blks;
@@ -1654,7 +1671,7 @@ int apfs_truncate(struct apfs_dstream_info *dstream, loff_t new_size)
 
 	/* "<=", because a partial write may have left extents beyond the end */
 	if (new_size <= dstream->ds_size)
-		return apfs_shrink_dstream(dstream, new_size);
+		return apfs_shrink_dstream(dstream, new_size, may_yield);
 
 	err = apfs_zero_dstream_tail(dstream);
 	if (err) {
@@ -1665,6 +1682,18 @@ int apfs_truncate(struct apfs_dstream_info *dstream, loff_t new_size)
 	new_blks = apfs_size_to_blocks(sb, new_size);
 	old_blks = apfs_size_to_blocks(sb, dstream->ds_size);
 	return apfs_create_hole(dstream, old_blks, new_blks);
+}
+
+/**
+ * apfs_truncate - Truncate a data stream's content without yielding
+ * @dstream:	data stream info
+ * @new_size:	the new size
+ *
+ * Returns 0 on success, or a negative error code in case of failure.
+ */
+int apfs_truncate(struct apfs_dstream_info *dstream, loff_t new_size)
+{
+	return apfs_truncate_may_yield(dstream, new_size, false);
 }
 
 /**
@@ -1688,7 +1717,8 @@ static int apfs_dstream_delete_front(struct super_block *sb, u64 ds_id)
 	int ret;
 
 	fq = &sm_raw->sm_fq[APFS_SFQ_MAIN];
-	if (le64_to_cpu(fq->sfq_count) > APFS_TRANS_MAIN_QUEUE_MAX)
+	if (le64_to_cpu(fq->sfq_count) > APFS_TRANS_MAIN_QUEUE_MAX ||
+	    apfs_main_fq_needs_commit(sb))
 		return -EAGAIN;
 
 	query = apfs_alloc_query(sbi->s_cat_root, NULL /* parent */);
@@ -1747,7 +1777,8 @@ next_extent:
 		}
 	}
 
-	if (le64_to_cpu(fq->sfq_count) <= APFS_TRANS_MAIN_QUEUE_MAX)
+	if (le64_to_cpu(fq->sfq_count) <= APFS_TRANS_MAIN_QUEUE_MAX &&
+	    !apfs_main_fq_needs_commit(sb))
 		goto next_extent;
 	ret = -EAGAIN;
 out:

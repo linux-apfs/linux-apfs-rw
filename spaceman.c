@@ -680,6 +680,7 @@ static int apfs_flush_free_queue(struct super_block *sb, unsigned int qid)
 	if (qid == APFS_SFQ_MAIN) {
 		fq_info = (void *)fq_root->object.data + sb->s_blocksize - sizeof(*fq_info);
 		sm->sm_main_fq_nodes = le64_to_cpu(fq_info->bt_node_count);
+		sm->sm_main_fq_recs = le64_to_cpu(fq_info->bt_key_count);
 		if (sm->sm_main_fq_nodes != 1) {
 			apfs_alert(sb, "main queue wasn't flushed in full - bug!");
 			err = -EFSCORRUPTED;
@@ -1052,8 +1053,10 @@ static int apfs_free_queue_try_insert(struct super_block *sb, u64 bno, u64 count
 		fq->sfq_oldest_xid = cpu_to_le64(nxi->nx_xid);
 	le64_add_cpu(&fq->sfq_count, count);
 
-	if (qid == APFS_SFQ_MAIN)
+	if (qid == APFS_SFQ_MAIN) {
 		sm->sm_main_fq_nodes = le64_to_cpu(fq_info->bt_node_count);
+		sm->sm_main_fq_recs = le64_to_cpu(fq_info->bt_key_count);
+	}
 
 fail:
 	apfs_free_query(query);
@@ -1137,6 +1140,50 @@ int apfs_free_queue_insert(struct super_block *sb, u64 bno, u64 count)
 	sm->sm_free_cache_base = bno;
 	sm->sm_free_cache_blkcnt = count;
 	return 0;
+}
+
+/**
+ * apfs_main_fq_needs_commit - Check if the main free queue is nearing its limit
+ * @sb: superblock structure
+ */
+bool apfs_main_fq_needs_commit(struct super_block *sb)
+{
+	struct apfs_spaceman *sm = APFS_SM(sb);
+	struct apfs_spaceman_free_queue *fq_main;
+	u16 node_limit;
+	u64 single_node_recs, max_recs, max_nodes;
+
+	if (!sm || !sm->sm_raw)
+		return false;
+
+	fq_main = &sm->sm_raw->sm_fq[APFS_SFQ_MAIN];
+	node_limit = le16_to_cpu(fq_main->sfq_tree_node_limit);
+	if (!node_limit)
+		return false;
+
+	/*
+	 * A fixed-KV free-queue root node holds at least ~142 multi-block
+	 * records on 4 KiB blocks. Trigger a commit at half the allowed
+	 * record/node budget so 1-node queues (containers under ~18 MiB)
+	 * and fragmented truncations never overflow sfq_tree_node_limit.
+	 */
+	single_node_recs = (sb->s_blocksize -
+			    sizeof(struct apfs_btree_node_phys) -
+			    sizeof(struct apfs_btree_info)) /
+			   (sizeof(struct apfs_kvoff) +
+			    sizeof(struct apfs_spaceman_free_queue_key) +
+			    sizeof(__le64));
+	max_recs = (u64)node_limit * (single_node_recs >> 1);
+	if (max_recs < 1)
+		max_recs = 1;
+	if (sm->sm_main_fq_recs >= max_recs)
+		return true;
+
+	max_nodes = (node_limit + 1) >> 1;
+	if (sm->sm_main_fq_nodes > 1 && sm->sm_main_fq_nodes >= max_nodes)
+		return true;
+
+	return false;
 }
 
 /**

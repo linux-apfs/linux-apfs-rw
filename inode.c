@@ -1783,7 +1783,7 @@ static int apfs_create_dstream_xfield(struct inode *inode,
 		return -ENOMEM;
 	memcpy(new_val, raw + query->off, query->len);
 
-	dstream_raw.size = cpu_to_le64(inode->i_size);
+	dstream_raw.size = cpu_to_le64(dstream->ds_size);
 	dstream_raw.alloced_size = cpu_to_le64(apfs_alloced_size(dstream));
 	if (apfs_vol_is_onekey(inode->i_sb))
 		dstream_raw.default_crypto_id = cpu_to_le64(APFS_CRYPTO_SW_ID);
@@ -1855,7 +1855,7 @@ static int apfs_inode_resize(struct inode *inode, struct apfs_query *query)
 		dstream = (struct apfs_dstream *)xval;
 
 		/* TODO: count bytes read and written */
-		dstream->size = cpu_to_le64(inode->i_size);
+		dstream->size = cpu_to_le64(ai->i_dstream.ds_size);
 		dstream->alloced_size = cpu_to_le64(apfs_alloced_size(&ai->i_dstream));
 		return 0;
 	}
@@ -2543,7 +2543,7 @@ static int apfs_setsize(struct inode *inode, loff_t new_size)
 	}
 
 	/* Must be called before ds_size is changed */
-	err = apfs_truncate(dstream, new_size);
+	err = apfs_truncate_may_yield(dstream, new_size, true /* may_yield */);
 	if (err) {
 		if (err != -EAGAIN)
 			apfs_err(sb, "truncation failed for ino 0x%llx", apfs_ino(inode));
@@ -2611,7 +2611,7 @@ retry:
 	err = apfs_transaction_start(sb, shrinking ? APFS_TRANS_DEL : APFS_TRANS_REG);
 	if (err) {
 		if (resizing && shrinking)
-			i_size_write(inode, old_size);
+			i_size_write(inode, APFS_I(inode)->i_dstream.ds_size);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
 		if (resizing)
 			filemap_invalidate_unlock(inode->i_mapping);
@@ -2623,6 +2623,13 @@ retry:
 	if (resizing) {
 		err = apfs_setsize(inode, new_size);
 		if (err == -EAGAIN) {
+			if (shrinking) {
+				APFS_NXI(sb)->nx_transaction.t_state |= APFS_NX_TRANS_FORCE_COMMIT;
+				err = apfs_transaction_commit(sb);
+				if (err)
+					goto fail;
+				goto retry;
+			}
 			APFS_NXI(sb)->nx_transaction.t_state |= APFS_NX_TRANS_DEFER_COMMIT;
 			err = apfs_transaction_commit(sb);
 			if (err)
