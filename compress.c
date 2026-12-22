@@ -120,6 +120,7 @@ static int apfs_compress_file_open(struct inode *inode, struct file *filp)
 		res = -ENOMEM;
 		goto fail;
 	}
+	memset(fd->buf, 0, APFS_COMPRESS_BLOCK);
 	fd->bufblk = -1;
 
 	is_rsrc = apfs_compress_is_rsrc(le32_to_cpu(fd->hdr.algo));
@@ -462,11 +463,16 @@ static int apfs_compress_readpage(struct file *filp, struct page *page)
 	ssize_t ret;
 	loff_t off;
 
+	if (!filp || !filp->private_data) {
+		unlock_page(page);
+		return -EIO;
+	}
+
 	/* Mostly copied from ext4_read_inline_page() */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
-	off = page_folio(page)->index << PAGE_SHIFT;
+	off = (loff_t)page_folio(page)->index << PAGE_SHIFT;
 #else
-	off = page->index << PAGE_SHIFT;
+	off = (loff_t)page->index << PAGE_SHIFT;
 #endif
 	addr = kmap(page);
 	ret = apfs_compress_file_read_page(filp, addr, off);
@@ -514,6 +520,8 @@ int apfs_compress_get_size(struct inode *inode, loff_t *size)
 	if (!apfs_compress_is_supported(le32_to_cpu(hdr.algo)))
 		return 1;
 
+	if (le64_to_cpu(hdr.size) > (u64)S64_MAX)
+		return 1;
 	*size = le64_to_cpu(hdr.size);
 	return 0;
 }

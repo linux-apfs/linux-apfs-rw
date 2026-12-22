@@ -4,7 +4,9 @@
  */
 
 #include <linux/blkdev.h>
+#include <linux/highmem.h>
 #include <linux/rmap.h>
+#include <linux/string.h>
 #include "apfs.h"
 
 static int apfs_blkdev_issue_flush(struct block_device *bdev)
@@ -43,6 +45,18 @@ static int apfs_checkpoint_end(struct super_block *sb)
 
 	ASSERT(!(sb->s_flags & SB_RDONLY));
 
+	/*
+	 * Flush all transaction blocks to stable storage before writing the
+	 * new checkpoint superblock so it cannot hit disk ahead of the data
+	 * and metadata it references.
+	 */
+	err = filemap_write_and_wait(bdev_map);
+	if (err)
+		return err;
+	err = apfs_blkdev_issue_flush(blkdev);
+	if (err)
+		return err;
+
 	bh = apfs_getblk(sb, nxi->nx_bno);
 	if (!bh) {
 		apfs_err(sb, "failed to map new checkpoint superblock");
@@ -50,14 +64,10 @@ static int apfs_checkpoint_end(struct super_block *sb)
 	}
 	obj->o_xid = cpu_to_le64(nxi->nx_xid);
 	apfs_obj_set_csum(sb, obj);
+	lock_buffer(bh);
 	memcpy(bh->b_data, obj, sb->s_blocksize);
-
-	err = filemap_write_and_wait(bdev_map);
-	if (err)
-		goto out;
-	err = apfs_blkdev_issue_flush(blkdev);
-	if (err)
-		goto out;
+	set_buffer_uptodate(bh);
+	unlock_buffer(bh);
 
 	mark_buffer_dirty(bh);
 	err = sync_dirty_buffer(bh);
@@ -162,6 +172,10 @@ static int apfs_read_single_ephemeral_object(struct super_block *sb, struct apfs
 	raw_sb = nxi->nx_raw;
 	data_base = le64_to_cpu(raw_sb->nx_xp_data_base);
 	data_blks = le32_to_cpu(raw_sb->nx_xp_data_blocks);
+	if (!data_blks) {
+		apfs_err(sb, "checkpoint data area has zero blocks");
+		return -EFSCORRUPTED;
+	}
 
 	list = nxi->nx_eph_list;
 	count = nxi->nx_eph_count;
@@ -173,6 +187,10 @@ static int apfs_read_single_ephemeral_object(struct super_block *sb, struct apfs
 	bno = le64_to_cpu(map->cpm_paddr);
 	oid = le64_to_cpu(map->cpm_oid);
 	size = le32_to_cpu(map->cpm_size);
+	if (bno < data_base || bno - data_base >= data_blks) {
+		apfs_err(sb, "ephemeral object paddr 0x%llx out of bounds", bno);
+		return -EFSCORRUPTED;
+	}
 	if (size > sb->s_blocksize << 1) {
 		/*
 		 * No reason not to support bigger objects, but there has to be
@@ -189,7 +207,7 @@ static int apfs_read_single_ephemeral_object(struct super_block *sb, struct apfs
 	if (!object)
 		return -ENOMEM;
 
-	data_idx = bno - data_base;
+	data_idx = (int)(bno - data_base);
 	for (i = 0; i < size >> sb->s_blocksize_bits; ++i) {
 		bh = apfs_sb_bread(sb, data_base + data_idx);
 		if (!bh) {
@@ -304,8 +322,9 @@ int apfs_read_ephemeral_objects(struct super_block *sb)
 	desc_index = le32_to_cpu(raw_sb->nx_xp_desc_index);
 	desc_blks = le32_to_cpu(raw_sb->nx_xp_desc_blocks);
 	desc_len = le32_to_cpu(raw_sb->nx_xp_desc_len);
-	if (desc_len == 0 || desc_blks == 0) {
-		apfs_err(sb, "the checkpoint descriptor area seems empty");
+	if (desc_len == 0 || desc_blks == 0 || desc_len > desc_blks) {
+		apfs_err(sb, "invalid checkpoint descriptor area bounds (%u/%u)",
+			 desc_len, desc_blks);
 		return -EFSCORRUPTED;
 	}
 
@@ -324,7 +343,14 @@ int apfs_read_ephemeral_objects(struct super_block *sb)
 
 		err = apfs_read_single_cpm_block(sb, cpm_bno);
 		if (err) {
+			int j;
+
 			apfs_err(sb, "failed to read cpm block %u", i);
+			for (j = 0; j < nxi->nx_eph_count; ++j)
+				kfree(nxi->nx_eph_list[j].object);
+			kfree(nxi->nx_eph_list);
+			nxi->nx_eph_list = NULL;
+			nxi->nx_eph_count = 0;
 			/* No transaction to abort yet */
 			apfs_force_readonly(nxi);
 			return err;
@@ -342,7 +368,6 @@ static void apfs_trans_commit_work(struct work_struct *work)
 
 	trans = container_of(to_delayed_work(work), struct apfs_nx_transaction, t_work);
 	nxi = container_of(trans, struct apfs_nxsb_info, nx_transaction);
-	sb = trans->t_work_sb;
 
 	/*
 	 * If sb is set then the transaction already started, there is no need
@@ -352,7 +377,8 @@ static void apfs_trans_commit_work(struct work_struct *work)
 	 * (TODO).
 	 */
 	down_write(&nxi->nx_big_sem);
-	if (!sb || sb->s_flags & SB_RDONLY) {
+	sb = trans->t_work_sb;
+	if (!sb || sb_rdonly(sb) || !trans->t_starts_count) {
 		/* The commit already took place, or there was an abort */
 		up_write(&nxi->nx_big_sem);
 		return;
@@ -374,6 +400,8 @@ void apfs_transaction_init(struct apfs_nx_transaction *trans)
 {
 	trans->t_state = 0;
 	INIT_DELAYED_WORK(&trans->t_work, apfs_trans_commit_work);
+	init_waitqueue_head(&trans->t_commit_wq);
+	trans->t_commit_owner = NULL;
 	INIT_LIST_HEAD(&trans->t_inodes);
 	INIT_LIST_HEAD(&trans->t_buffers);
 	trans->t_buffers_count = 0;
@@ -396,8 +424,10 @@ int apfs_transaction_start(struct super_block *sb, enum apfs_trans_kind kind)
 
 	down_write(&nxi->nx_big_sem);
 
-	if (sb->s_flags & SB_RDONLY) {
-		/* A previous transaction has failed; this should be rare */
+	if (sb_rdonly(sb) ||
+	    ((APFS_SB(sb)->s_crypto.enabled || apfs_vol_is_encrypted(sb)) &&
+	     !apfs_vol_is_sw_crypto_rw_capable(sb))) {
+		/* Read-only, unsupported encrypted, or previously aborted mount */
 		up_write(&nxi->nx_big_sem);
 		return -EROFS;
 	}
@@ -501,6 +531,7 @@ int apfs_transaction_flush_all_inodes(struct super_block *sb)
 		 */
 		list_del_init(&ai->i_list);
 
+		nx_trans->t_commit_owner = current;
 		nx_trans->t_state |= APFS_NX_TRANS_COMMITTING;
 		up_write(&nxi->nx_big_sem);
 
@@ -508,7 +539,9 @@ int apfs_transaction_flush_all_inodes(struct super_block *sb)
 		iput(inode);
 
 		down_write(&nxi->nx_big_sem);
-		nx_trans->t_state = 0;
+		nx_trans->t_state &= ~APFS_NX_TRANS_COMMITTING;
+		nx_trans->t_commit_owner = NULL;
+		wake_up_all(&nx_trans->t_commit_wq);
 
 		/* Transaction aborted during writeback, error code is lost */
 		if (sb->s_flags & SB_RDONLY) {
@@ -621,7 +654,10 @@ static int apfs_write_ephemeral_objects(struct super_block *sb)
 	}
 
 	for (i = 0; i < nxi->nx_eph_count; ++i) {
-		if (data_len == data_limit) {
+		eph_info = &nxi->nx_eph_list[i];
+		obj_blkcnt = eph_info->size >> sb->s_blocksize_bits;
+		if (obj_blkcnt > data_limit - data_len) {
+			brelse(cpm_bh);
 			apfs_err(sb, "too many checkpoint data blocks");
 			return -EFSCORRUPTED;
 		}
@@ -642,9 +678,7 @@ static int apfs_write_ephemeral_objects(struct super_block *sb)
 			desc_len += 1;
 		}
 
-		eph_info = &nxi->nx_eph_list[i];
 		data_next = (data_index + data_len) % data_blks;
-		obj_blkcnt = eph_info->size >> sb->s_blocksize_bits;
 
 		err = apfs_create_cpoint_map(sb, cpm, eph_info->object, data_base + data_next, eph_info->size);
 		if (err) {
@@ -674,6 +708,11 @@ static int apfs_write_ephemeral_objects(struct super_block *sb)
 	cpm = NULL;
 	cpm_bh = NULL;
 
+	if (desc_len >= desc_limit) {
+		apfs_err(sb, "too many checkpoint descriptor blocks");
+		return -EFSCORRUPTED;
+	}
+
 	/*
 	 * The checkpoint superblock can't be set until the very end of the
 	 * transaction commit, but allocate its block here already.
@@ -692,6 +731,138 @@ static int apfs_write_ephemeral_objects(struct super_block *sb)
 	raw_sb->nx_xp_data_index = cpu_to_le32(data_index);
 	raw_sb->nx_xp_data_len = cpu_to_le32(data_len);
 
+	return 0;
+}
+
+static void apfs_copy_from_bh(void *dst, struct buffer_head *bh, size_t len)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+	void *kaddr = kmap_local_folio(bh->b_folio, bh_offset(bh));
+
+	memcpy(dst, kaddr, len);
+	kunmap_local(kaddr);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+	void *kaddr = kmap_local_page(bh->b_page);
+
+	memcpy(dst, (u8 *)kaddr + bh_offset(bh), len);
+	kunmap_local(kaddr);
+#else
+	void *kaddr = kmap_atomic(bh->b_page);
+
+	memcpy(dst, (u8 *)kaddr + bh_offset(bh), len);
+	kunmap_atomic(kaddr);
+#endif
+}
+
+/*
+ * Write-protect any MAP_SHARED mappings of a file data folio before I/O
+ * submission so concurrent mmap writes fault into apfs_page_mkwrite() and
+ * block on nx_big_sem until commit finishes instead of being lost when the
+ * post-wait cleanup marks the folio clean.
+ */
+static void apfs_mkclean_data_bh(struct buffer_head *bh)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+	struct folio *folio = bh->b_folio;
+
+	folio_get(folio);
+	folio_lock(folio);
+	folio_mkclean(folio);
+	folio_unlock(folio);
+	folio_put(folio);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
+	struct folio *folio = page_folio(bh->b_page);
+
+	folio_get(folio);
+	folio_lock(folio);
+	folio_mkclean(folio);
+	folio_unlock(folio);
+	folio_put(folio);
+#else
+	struct page *page = bh->b_page;
+
+	get_page(page);
+	lock_page(page);
+	page_mkclean(page);
+	unlock_page(page);
+	put_page(page);
+#endif
+}
+
+/*
+ * Write-protect any MAP_SHARED mappings of a file data folio before
+ * snapshotting its plaintext into the encrypted staging buffer @enc_bh.
+ * Leaves @enc_bh locked for in-place encryption. Any subsequent mmap write
+ * faults into apfs_page_mkwrite() and blocks on nx_big_sem until commit ends.
+ */
+static void apfs_snapshot_data_bh(struct buffer_head *enc_bh,
+				  struct buffer_head *bh, size_t len)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+	struct folio *folio = bh->b_folio;
+
+	folio_get(folio);
+	folio_lock(folio);
+	folio_mkclean(folio);
+	lock_buffer(enc_bh);
+	apfs_copy_from_bh(enc_bh->b_data, bh, len);
+	folio_unlock(folio);
+	folio_put(folio);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
+	struct folio *folio = page_folio(bh->b_page);
+
+	folio_get(folio);
+	folio_lock(folio);
+	folio_mkclean(folio);
+	lock_buffer(enc_bh);
+	apfs_copy_from_bh(enc_bh->b_data, bh, len);
+	folio_unlock(folio);
+	folio_put(folio);
+#else
+	struct page *page = bh->b_page;
+
+	get_page(page);
+	lock_page(page);
+	page_mkclean(page);
+	lock_buffer(enc_bh);
+	apfs_copy_from_bh(enc_bh->b_data, bh, len);
+	unlock_page(page);
+	put_page(page);
+#endif
+}
+
+/**
+ * apfs_detach_encrypted_cat_roots - Detach encrypted catalog roots from bhs
+ * @sb: superblock structure
+ *
+ * Copies any in-transaction encrypted volume's s_cat_root plaintext (after its
+ * Fletcher-64 checksum has been computed) into an independent kmalloc buffer
+ * and releases its o_bh before commit encrypts metadata buffers in-place.
+ */
+static int apfs_detach_encrypted_cat_roots(struct super_block *sb)
+{
+	struct apfs_nxsb_info *nxi = APFS_NXI(sb);
+	struct apfs_sb_info *sbi;
+
+	mutex_lock(&nxs_mutex);
+	list_for_each_entry(sbi, &nxi->vol_list, list) {
+		struct apfs_node *root = sbi->s_cat_root;
+		char *buf;
+
+		if (!sbi->s_crypto.enabled || !root || !root->object.o_bh)
+			continue;
+
+		buf = kmalloc(sb->s_blocksize, GFP_NOFS);
+		if (!buf) {
+			mutex_unlock(&nxs_mutex);
+			return -ENOMEM;
+		}
+		memcpy(buf, root->object.data, sb->s_blocksize);
+		brelse(root->object.o_bh);
+		root->object.o_bh = NULL;
+		root->object.data = buf;
+	}
+	mutex_unlock(&nxs_mutex);
 	return 0;
 }
 
@@ -743,21 +914,89 @@ static int apfs_transaction_commit_nx(struct super_block *sb)
 	if (err)
 		return err;
 
+	/*
+	 * Compute Fletcher-64 checksums on plaintext metadata first, then
+	 * detach any encrypted catalog root into its own plaintext buffer
+	 * before encrypting metadata buffers in-place.
+	 */
 	list_for_each_entry(bhi, &nx_trans->t_buffers, list) {
 		struct buffer_head *bh = bhi->bh;
 
 		ASSERT(buffer_trans(bh));
-
 		if (buffer_csum(bh))
 			apfs_obj_set_csum(sb, (void *)bh->b_data);
+	}
+
+	err = apfs_detach_encrypted_cat_roots(sb);
+	if (err)
+		return err;
+
+	list_for_each_entry(bhi, &nx_trans->t_buffers, list) {
+		struct buffer_head *bh = bhi->bh;
+		struct super_block *vol_sb;
+		u64 base_tweak;
+
+		if (!buffer_encrypt(bh))
+			continue;
+
+		vol_sb = bhi->sb ? bhi->sb : sb;
+		base_tweak = (u64)bh->b_blocknr <<
+			     (vol_sb->s_blocksize_bits - APFS_CRYPTO_SECTOR_SHIFT);
+
+		if (buffer_csum(bh)) {
+			/* Encrypt metadata block in-place so bdev cache matches disk */
+			lock_buffer(bh);
+			err = apfs_encrypt_buf(&APFS_SB(vol_sb)->s_crypto,
+					       bh->b_data, vol_sb->s_blocksize,
+					       base_tweak);
+			unlock_buffer(bh);
+			if (err)
+				return err;
+		} else {
+			/*
+			 * File data bh belongs to an inode's page cache and must
+			 * remain plaintext; encrypt into a bdev staging buffer.
+			 */
+			struct buffer_head *enc_bh;
+
+			enc_bh = __apfs_getblk(vol_sb, bh->b_blocknr);
+			if (!enc_bh)
+				return -EIO;
+			apfs_snapshot_data_bh(enc_bh, bh, vol_sb->s_blocksize);
+			err = apfs_encrypt_buf(&APFS_SB(vol_sb)->s_crypto,
+					       enc_bh->b_data, vol_sb->s_blocksize,
+					       base_tweak);
+			if (err) {
+				clear_buffer_uptodate(enc_bh);
+				memzero_explicit(enc_bh->b_data, vol_sb->s_blocksize);
+				unlock_buffer(enc_bh);
+				brelse(enc_bh);
+				return err;
+			}
+			set_buffer_uptodate(enc_bh);
+			unlock_buffer(enc_bh);
+			bhi->io_bh = enc_bh;
+		}
+	}
+
+	list_for_each_entry(bhi, &nx_trans->t_buffers, list) {
+		struct buffer_head *bh = bhi->bh;
+		struct buffer_head *io_bh = bhi->io_bh ? bhi->io_bh : bh;
+
+		ASSERT(buffer_trans(bh));
+		if (!buffer_csum(bh) && !buffer_encrypt(bh))
+			apfs_mkclean_data_bh(bh);
 
 		clear_buffer_dirty(bh);
-		get_bh(bh);
-		lock_buffer(bh);
-		apfs_submit_bh(REQ_OP_WRITE, REQ_SYNC, bh);
+		if (io_bh != bh)
+			clear_buffer_dirty(io_bh);
+		get_bh(io_bh);
+		lock_buffer(io_bh);
+		apfs_submit_bh(REQ_OP_WRITE, REQ_SYNC, io_bh);
 	}
 	list_for_each_entry_safe(bhi, tmp, &nx_trans->t_buffers, list) {
 		struct buffer_head *bh = bhi->bh;
+		struct buffer_head *io_bh = bhi->io_bh ? bhi->io_bh : bh;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
 		struct folio *folio = NULL;
 #else
@@ -767,14 +1006,19 @@ static int apfs_transaction_commit_nx(struct super_block *sb)
 
 		ASSERT(buffer_trans(bh));
 
-		wait_on_buffer(bh);
-		if (!buffer_uptodate(bh)) {
+		wait_on_buffer(io_bh);
+		if (!buffer_uptodate(io_bh)) {
 			apfs_err(sb, "failed to write some blocks");
 			return -EIO;
+		}
+		if (bhi->io_bh) {
+			brelse(bhi->io_bh);
+			bhi->io_bh = NULL;
 		}
 
 		list_del(&bhi->list);
 		clear_buffer_trans(bh);
+		clear_buffer_encrypt(bh);
 		nx_trans->t_buffers_count--;
 
 		bh->b_private = NULL;
@@ -866,7 +1110,6 @@ static bool apfs_transaction_need_commit(struct super_block *sb)
 		int buffers_max = nxi->nx_trans_buffers_max;
 		int starts_max = APFS_TRANS_STARTS_MAX;
 		int mq_max = APFS_TRANS_MAIN_QUEUE_MAX;
-		int maxnodes;
 
 		/*
 		 * Try to avoid committing halfway through a data block write,
@@ -897,15 +1140,11 @@ static bool apfs_transaction_need_commit(struct super_block *sb)
 			return true;
 
 		/*
-		 * The main free queue can become unbalanced enough to reach
-		 * the node limit while being mostly empty. For now, the only
-		 * way I have to rebalance it is to flush it entirely with a
-		 * new transaction. We could wait longer to do it, but I don't
-		 * see the point.
+		 * Commit before the main free queue approaches its record or
+		 * node budget so 1-node queues (containers under ~18 MiB) and
+		 * fragmented operations never overflow sfq_tree_node_limit.
 		 */
-		maxnodes = le16_to_cpu(fq_main->sfq_tree_node_limit);
-		maxnodes = (maxnodes + 1) >> 1;
-		if (sm->sm_main_fq_nodes > 1 && sm->sm_main_fq_nodes >= maxnodes)
+		if (apfs_main_fq_needs_commit(sb))
 			return true;
 	}
 
@@ -989,12 +1228,29 @@ int apfs_transaction_join(struct super_block *sb, struct buffer_head *bh)
 		return -ENOMEM;
 	get_bh(bh);
 	bhi->bh = bh;
+	bhi->sb = sb;
 	list_add(&bhi->list, &nx_trans->t_buffers);
 	nx_trans->t_buffers_count++;
 
 	set_buffer_trans(bh);
 	bh->b_private = bhi;
 	return 0;
+}
+
+/**
+ * apfs_transaction_mark_encrypt - Mark a transaction buffer for commit encryption
+ * @sb:	owning volume superblock
+ * @bh:	the buffer head (must already be in the current transaction)
+ */
+void apfs_transaction_mark_encrypt(struct super_block *sb, struct buffer_head *bh)
+{
+	struct apfs_bh_info *bhi;
+
+	ASSERT(buffer_trans(bh));
+	bhi = bh->b_private;
+	if (bhi)
+		bhi->sb = sb;
+	set_buffer_encrypt(bh);
 }
 
 /**
@@ -1006,11 +1262,100 @@ static void apfs_force_readonly(struct apfs_nxsb_info *nxi)
 	struct apfs_sb_info *sbi = NULL;
 	struct super_block *sb = NULL;
 
+	mutex_lock(&nxs_mutex);
 	list_for_each_entry(sbi, &nxi->vol_list, list) {
 		sb = sbi->s_vobject.sb;
-		sb->s_flags |= SB_RDONLY;
+		if (sb)
+			sb->s_flags |= SB_RDONLY;
 	}
 	nxi->nx_flags &= ~APFS_READWRITE;
+	mutex_unlock(&nxs_mutex);
+}
+
+/**
+ * apfs_transaction_force_ro - Commit any pending transaction and set SB_RDONLY
+ * @sb: superblock structure
+ *
+ * Atomically commits any deferred transaction and marks @sb read-only while
+ * holding nx_big_sem so no new transaction can slip in before SB_RDONLY is set.
+ * Returns 0 on success, or a negative error code on commit failure.
+ */
+int apfs_transaction_force_ro(struct super_block *sb)
+{
+	struct apfs_nxsb_info *nxi = APFS_NXI(sb);
+	struct apfs_nx_transaction *nx_trans = &nxi->nx_transaction;
+	int err = 0;
+
+retry:
+	down_write(&nxi->nx_big_sem);
+	if ((nx_trans->t_state & APFS_NX_TRANS_COMMITTING) &&
+	    nx_trans->t_commit_owner != current) {
+		up_write(&nxi->nx_big_sem);
+		wait_event(nx_trans->t_commit_wq,
+			   !(nx_trans->t_state & APFS_NX_TRANS_COMMITTING));
+		goto retry;
+	}
+	if (sb_rdonly(sb)) {
+		up_write(&nxi->nx_big_sem);
+		return 0;
+	}
+
+	if (nx_trans->t_starts_count != 0) {
+		nx_trans->t_state = 0;
+		err = apfs_transaction_commit_nx(sb);
+		if (err) {
+			apfs_err(sb, "remount-ro transaction commit failed");
+			apfs_transaction_abort(sb);
+			return err;
+		}
+		nx_trans->t_work_sb = NULL;
+		cancel_delayed_work(&nx_trans->t_work);
+	} else if (nx_trans->t_work_sb == sb) {
+		nx_trans->t_work_sb = NULL;
+	}
+
+	sb->s_flags |= SB_RDONLY;
+	up_write(&nxi->nx_big_sem);
+	return 0;
+}
+
+/**
+ * apfs_transaction_sync - Wait for any in-flight commit and force-commit
+ * @sb: superblock structure
+ */
+int apfs_transaction_sync(struct super_block *sb)
+{
+	struct apfs_nxsb_info *nxi = APFS_NXI(sb);
+	struct apfs_nx_transaction *nx_trans = &nxi->nx_transaction;
+	int err;
+
+retry:
+	down_write(&nxi->nx_big_sem);
+	if ((nx_trans->t_state & APFS_NX_TRANS_COMMITTING) &&
+	    nx_trans->t_commit_owner != current) {
+		up_write(&nxi->nx_big_sem);
+		wait_event(nx_trans->t_commit_wq,
+			   !(nx_trans->t_state & APFS_NX_TRANS_COMMITTING));
+		goto retry;
+	}
+	up_write(&nxi->nx_big_sem);
+
+	err = apfs_transaction_start(sb, APFS_TRANS_SYNC);
+	if (err)
+		return err;
+	if ((nx_trans->t_state & APFS_NX_TRANS_COMMITTING) &&
+	    nx_trans->t_commit_owner != current) {
+		nx_trans->t_starts_count--;
+		up_write(&nxi->nx_big_sem);
+		wait_event(nx_trans->t_commit_wq,
+			   !(nx_trans->t_state & APFS_NX_TRANS_COMMITTING));
+		goto retry;
+	}
+	nx_trans->t_state |= APFS_NX_TRANS_FORCE_COMMIT;
+	err = apfs_transaction_commit(sb);
+	if (err)
+		apfs_transaction_abort(sb);
+	return err;
 }
 
 /**
@@ -1027,6 +1372,7 @@ void apfs_transaction_abort(struct super_block *sb)
 	struct apfs_nx_transaction *nx_trans = &nxi->nx_transaction;
 	struct apfs_bh_info *bhi, *tmp;
 	struct apfs_inode_info *ai, *ai_tmp;
+	LIST_HEAD(inodes);
 
 	if (sb->s_flags & SB_RDONLY) {
 		/* Transaction already aborted, do nothing */
@@ -1037,11 +1383,38 @@ void apfs_transaction_abort(struct super_block *sb)
 	}
 
 	nx_trans->t_state = 0;
+	nx_trans->t_commit_owner = NULL;
+	wake_up_all(&nx_trans->t_commit_wq);
+	nx_trans->t_work_sb = NULL;
+	nx_trans->t_starts_count = 0;
+	nx_trans->t_buffers_count = 0;
+	cancel_delayed_work(&nx_trans->t_work);
 	apfs_err(sb, "aborting transaction");
 
 	--nxi->nx_xid;
 	list_for_each_entry_safe(bhi, tmp, &nx_trans->t_buffers, list) {
 		struct buffer_head *bh = bhi->bh;
+
+		if (bhi->io_bh) {
+			wait_on_buffer(bhi->io_bh);
+			lock_buffer(bhi->io_bh);
+			clear_buffer_uptodate(bhi->io_bh);
+			memzero_explicit(bhi->io_bh->b_data, sb->s_blocksize);
+			unlock_buffer(bhi->io_bh);
+			brelse(bhi->io_bh);
+			bhi->io_bh = NULL;
+		}
+
+		wait_on_buffer(bh);
+		if (buffer_encrypt(bh)) {
+			clear_buffer_encrypt(bh);
+			if (buffer_csum(bh)) {
+				lock_buffer(bh);
+				clear_buffer_uptodate(bh);
+				memzero_explicit(bh->b_data, sb->s_blocksize);
+				unlock_buffer(bh);
+			}
+		}
 
 		bh->b_private = NULL;
 		clear_buffer_dirty(bh);
@@ -1053,6 +1426,7 @@ void apfs_transaction_abort(struct super_block *sb)
 		list_del(&bhi->list);
 		kfree(bhi);
 	}
+	list_splice_init(&nx_trans->t_inodes, &inodes);
 
 	/*
 	 * It's not possible to undo in-memory changes from old operations in
@@ -1062,7 +1436,7 @@ void apfs_transaction_abort(struct super_block *sb)
 
 	up_write(&nxi->nx_big_sem);
 
-	list_for_each_entry_safe(ai, ai_tmp, &nx_trans->t_inodes, i_list) {
+	list_for_each_entry_safe(ai, ai_tmp, &inodes, i_list) {
 		list_del_init(&ai->i_list);
 		iput(&ai->vfs_inode);
 	}

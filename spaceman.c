@@ -160,7 +160,12 @@ static int apfs_allocate_ip_bitmap(struct super_block *sb, u16 *offset_p)
 	 * with the "free_head". Allocate this head then, and make the next
 	 * block into the new head.
 	 */
-	old_head_off = free_next_offset + free_head * sizeof(*old_head_p);
+	u64 old_head_off_64 = (u64)free_next_offset + (u64)free_head * sizeof(*old_head_p);
+	if (old_head_off_64 > U32_MAX) {
+		apfs_err(sb, "free_next head offset overflow");
+		return -EFSCORRUPTED;
+	}
+	old_head_off = (u32)old_head_off_64;
 	old_head_p = apfs_spaceman_get_16(sb, old_head_off);
 	if (!old_head_p) {
 		apfs_err(sb, "free_next head offset out of bounds (%u)", old_head_off);
@@ -193,6 +198,7 @@ static int apfs_free_ip_bitmap(struct super_block *sb, u16 offset)
 	struct apfs_spaceman *spaceman = NULL;
 	struct apfs_spaceman_phys *sm_raw = NULL;
 	u32 free_next_offset, old_tail_off;
+	u64 old_tail_off_64;
 	u16 free_tail;
 	__le16 *old_tail_p = NULL;
 
@@ -206,7 +212,12 @@ static int apfs_free_ip_bitmap(struct super_block *sb, u16 offset)
 	 * with the "free_tail". The block getting freed will become the new
 	 * tail of the list.
 	 */
-	old_tail_off = free_next_offset + free_tail * sizeof(*old_tail_p);
+	old_tail_off_64 = (u64)free_next_offset + (u64)free_tail * sizeof(*old_tail_p);
+	if (old_tail_off_64 > U32_MAX) {
+		apfs_err(sb, "free_next tail offset overflow");
+		return -EFSCORRUPTED;
+	}
+	old_tail_off = (u32)old_tail_off_64;
 	old_tail_p = apfs_spaceman_get_16(sb, old_tail_off);
 	if (!old_tail_p) {
 		apfs_err(sb, "free_next tail offset out of bounds (%u)", old_tail_off);
@@ -493,9 +504,15 @@ static int apfs_ip_mark_free(struct super_block *sb, u64 bno)
 	struct apfs_spaceman *sm = APFS_SM(sb);
 	struct apfs_spaceman_phys *sm_raw = sm->sm_raw;
 	struct apfs_ip_bitmap_block_info *info = NULL;
+	u64 bmap_idx;
 
 	bno -= le64_to_cpu(sm_raw->sm_ip_base);
-	info = &sm->sm_ip_bmaps[bno >> sm->sm_ip_bmaps_shift];
+	bmap_idx = bno >> sm->sm_ip_bmaps_shift;
+	if (bmap_idx >= le32_to_cpu(sm_raw->sm_ip_bm_size_in_blocks)) {
+		apfs_err(sb, "ip bitmap index out of bounds (%llu)", bmap_idx);
+		return -EFSCORRUPTED;
+	}
+	info = &sm->sm_ip_bmaps[bmap_idx];
 	__clear_bit_le(bno & sm->sm_ip_bmaps_mask, info->block);
 	info->dirty = true;
 
@@ -522,7 +539,7 @@ static int apfs_flush_fq_rec(struct apfs_node *root, u64 xid, u64 *len)
 	struct apfs_spaceman *sm = APFS_SM(sb);
 	struct apfs_query *query = NULL;
 	struct apfs_fq_rec fqrec = {0};
-	u64 bno;
+	u64 bno, blkcnt;
 	int err;
 
 	query = apfs_alloc_query(root, NULL /* parent */);
@@ -543,6 +560,15 @@ static int apfs_flush_fq_rec(struct apfs_node *root, u64 xid, u64 *len)
 		goto fail;
 	}
 
+	blkcnt = le64_to_cpu(APFS_NXI(sb)->nx_raw->nx_block_count);
+	if (fqrec.len == 0 || fqrec.bno > U64_MAX - fqrec.len ||
+	    fqrec.bno + fqrec.len > blkcnt) {
+		apfs_err(sb, "free queue record out of bounds (bno=0x%llx len=0x%llx)",
+			 fqrec.bno, fqrec.len);
+		err = -EFSCORRUPTED;
+		goto fail;
+	}
+
 	for (bno = fqrec.bno; bno < fqrec.bno + fqrec.len; ++bno) {
 		if (apfs_block_in_ip(sm, bno))
 			err = apfs_ip_mark_free(sb, bno);
@@ -552,6 +578,8 @@ static int apfs_flush_fq_rec(struct apfs_node *root, u64 xid, u64 *len)
 			apfs_err(sb, "freeing block 0x%llx failed (%d)", (unsigned long long)bno, err);
 			goto fail;
 		}
+		if (((bno - fqrec.bno) & 1023) == 1023)
+			cond_resched();
 	}
 	err = apfs_btree_remove(query);
 	if (err) {
@@ -567,24 +595,29 @@ fail:
 
 /**
  * apfs_free_queue_oldest_xid - Find the oldest xid among the free queue records
- * @root: free queue root node
+ * @root:	free queue root node
+ * @xid:	on return, the oldest xid (or 0 if the free queue is empty)
+ *
+ * Returns 0 on success or a negative error code in case of corruption.
  */
-static u64 apfs_free_queue_oldest_xid(struct apfs_node *root)
+static int apfs_free_queue_oldest_xid(struct apfs_node *root, u64 *xid)
 {
 	struct apfs_spaceman_free_queue_key *key;
 	char *raw = root->object.data;
 	int len, off;
 
-	if (root->records == 0)
-		return 0;
-	len = apfs_node_locate_key(root, 0, &off);
-	if (len != sizeof(*key)) {
-		/* TODO: abort transaction */
-		apfs_err(root->object.sb, "bad key length (%d)", len);
+	if (root->records == 0) {
+		*xid = 0;
 		return 0;
 	}
+	len = apfs_node_locate_key(root, 0, &off);
+	if (len != sizeof(*key)) {
+		apfs_err(root->object.sb, "bad key length (%d)", len);
+		return -EFSCORRUPTED;
+	}
 	key = (struct apfs_spaceman_free_queue_key *)(raw + off);
-	return le64_to_cpu(key->sfqk_xid);
+	*xid = le64_to_cpu(key->sfqk_xid);
+	return 0;
 }
 
 /**
@@ -638,13 +671,16 @@ static int apfs_flush_free_queue(struct super_block *sb, unsigned int qid)
 				le64_add_cpu(&fq->sfq_count, -count);
 			}
 		}
-		oldest = apfs_free_queue_oldest_xid(fq_root);
+		err = apfs_free_queue_oldest_xid(fq_root, &oldest);
+		if (err)
+			goto fail;
 		fq->sfq_oldest_xid = cpu_to_le64(oldest);
 	}
 
 	if (qid == APFS_SFQ_MAIN) {
 		fq_info = (void *)fq_root->object.data + sb->s_blocksize - sizeof(*fq_info);
 		sm->sm_main_fq_nodes = le64_to_cpu(fq_info->bt_node_count);
+		sm->sm_main_fq_recs = le64_to_cpu(fq_info->bt_key_count);
 		if (sm->sm_main_fq_nodes != 1) {
 			apfs_alert(sb, "main queue wasn't flushed in full - bug!");
 			err = -EFSCORRUPTED;
@@ -703,8 +739,9 @@ static struct apfs_spaceman *apfs_allocate_spaceman(struct super_block *sb, stru
 
 	/* We don't expect filesystems this big, it would be like 260 TiB */
 	bmap_cnt = le32_to_cpu(raw->sm_ip_bm_size_in_blocks);
-	if (bmap_cnt > 200) {
-		apfs_err(sb, "too many ip bitmap blocks (%u)", bmap_cnt);
+	if (bmap_cnt == 0 || bmap_cnt > 200 ||
+	    le64_to_cpu(raw->sm_ip_block_count) > (u64)bmap_cnt * blk_bitcnt) {
+		apfs_err(sb, "invalid ip bitmap block count (%u)", bmap_cnt);
 		return ERR_PTR(-EFSCORRUPTED);
 	}
 	sm_size = sizeof(*spaceman) + bmap_cnt * sizeof(spaceman->sm_ip_bmaps[0]);
@@ -897,9 +934,13 @@ static void apfs_ip_mark_used(struct super_block *sb, u64 bno)
 	struct apfs_spaceman *sm = APFS_SM(sb);
 	struct apfs_spaceman_phys *sm_raw = sm->sm_raw;
 	struct apfs_ip_bitmap_block_info *info = NULL;
+	u64 bmap_idx;
 
 	bno -= le64_to_cpu(sm_raw->sm_ip_base);
-	info = &sm->sm_ip_bmaps[bno >> sm->sm_ip_bmaps_shift];
+	bmap_idx = bno >> sm->sm_ip_bmaps_shift;
+	if (WARN_ON_ONCE(bmap_idx >= le32_to_cpu(sm_raw->sm_ip_bm_size_in_blocks)))
+		return;
+	info = &sm->sm_ip_bmaps[bmap_idx];
 	__set_bit_le(bno & sm->sm_ip_bmaps_mask, info->block);
 	info->dirty = true;
 }
@@ -1012,8 +1053,10 @@ static int apfs_free_queue_try_insert(struct super_block *sb, u64 bno, u64 count
 		fq->sfq_oldest_xid = cpu_to_le64(nxi->nx_xid);
 	le64_add_cpu(&fq->sfq_count, count);
 
-	if (qid == APFS_SFQ_MAIN)
+	if (qid == APFS_SFQ_MAIN) {
 		sm->sm_main_fq_nodes = le64_to_cpu(fq_info->bt_node_count);
+		sm->sm_main_fq_recs = le64_to_cpu(fq_info->bt_key_count);
+	}
 
 fail:
 	apfs_free_query(query);
@@ -1097,6 +1140,50 @@ int apfs_free_queue_insert(struct super_block *sb, u64 bno, u64 count)
 	sm->sm_free_cache_base = bno;
 	sm->sm_free_cache_blkcnt = count;
 	return 0;
+}
+
+/**
+ * apfs_main_fq_needs_commit - Check if the main free queue is nearing its limit
+ * @sb: superblock structure
+ */
+bool apfs_main_fq_needs_commit(struct super_block *sb)
+{
+	struct apfs_spaceman *sm = APFS_SM(sb);
+	struct apfs_spaceman_free_queue *fq_main;
+	u16 node_limit;
+	u64 single_node_recs, max_recs, max_nodes;
+
+	if (!sm || !sm->sm_raw)
+		return false;
+
+	fq_main = &sm->sm_raw->sm_fq[APFS_SFQ_MAIN];
+	node_limit = le16_to_cpu(fq_main->sfq_tree_node_limit);
+	if (!node_limit)
+		return false;
+
+	/*
+	 * A fixed-KV free-queue root node holds at least ~142 multi-block
+	 * records on 4 KiB blocks. Trigger a commit at half the allowed
+	 * record/node budget so 1-node queues (containers under ~18 MiB)
+	 * and fragmented truncations never overflow sfq_tree_node_limit.
+	 */
+	single_node_recs = (sb->s_blocksize -
+			    sizeof(struct apfs_btree_node_phys) -
+			    sizeof(struct apfs_btree_info)) /
+			   (sizeof(struct apfs_kvoff) +
+			    sizeof(struct apfs_spaceman_free_queue_key) +
+			    sizeof(__le64));
+	max_recs = (u64)node_limit * (single_node_recs >> 1);
+	if (max_recs < 1)
+		max_recs = 1;
+	if (sm->sm_main_fq_recs >= max_recs)
+		return true;
+
+	max_nodes = (node_limit + 1) >> 1;
+	if (sm->sm_main_fq_nodes > 1 && sm->sm_main_fq_nodes >= max_nodes)
+		return true;
+
+	return false;
 }
 
 /**
@@ -1257,7 +1344,8 @@ static int apfs_chunk_alloc_free(struct super_block *sb,
 		} else
 			sm->sm_free_count += 1;
 	}
-	mark_buffer_dirty(bmap_bh);
+	if (!err)
+		mark_buffer_dirty(bmap_bh);
 
 fail:
 	brelse(bmap_bh);
@@ -1422,6 +1510,10 @@ static int apfs_main_free(struct super_block *sb, u64 bno)
 	cib_idx = chunk_idx;
 	chunk_idx = do_div(cib_idx, sm->sm_chunks_per_cib);
 
+	if (cib_idx >= sm->sm_cib_count) {
+		apfs_err(sb, "cib index out of bounds (%llu)", cib_idx);
+		return -EFSCORRUPTED;
+	}
 	cib_bno = apfs_spaceman_read_cib_addr(sb, cib_idx);
 	cib_bh = apfs_sb_bread(sb, cib_bno);
 	if (!cib_bh) {

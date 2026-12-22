@@ -13,6 +13,7 @@
 #include <linux/buffer_head.h>
 #include <linux/statfs.h>
 #include <linux/seq_file.h>
+#include <linux/vmalloc.h>
 #include "apfs.h"
 #include "version.h"
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
@@ -112,7 +113,7 @@ static struct buffer_head *apfs_read_super_copy(struct super_block *sb)
 {
 	struct buffer_head *bh;
 	struct apfs_nx_superblock *msb_raw;
-	int blocksize;
+	u32 blocksize;
 	int err = -EINVAL;
 
 	/*
@@ -137,11 +138,18 @@ static struct buffer_head *apfs_read_super_copy(struct super_block *sb)
 		goto fail;
 	}
 
+	if (blocksize < APFS_NX_MINIMUM_BLOCK_SIZE || blocksize > PAGE_SIZE ||
+	    !is_power_of_2(blocksize)) {
+		apfs_err(sb, "unsupported blocksize %u (page size %lu)",
+			 blocksize, (unsigned long)PAGE_SIZE);
+		goto fail;
+	}
+
 	if (sb->s_blocksize != blocksize) {
 		brelse(bh);
 
 		if (!apfs_sb_set_blocksize(sb, blocksize)) {
-			apfs_err(sb, "bad blocksize %d", blocksize);
+			apfs_err(sb, "bad blocksize %u", blocksize);
 			return ERR_PTR(err);
 		}
 		bh = apfs_sb_bread(sb, APFS_NX_BLOCK_NUM);
@@ -170,9 +178,7 @@ static void apfs_make_super_copy(struct super_block *sb)
 	struct apfs_sb_info *sbi = APFS_SB(sb);
 	struct apfs_nxsb_info *nxi = sbi->s_nxi;
 	struct buffer_head *bh;
-
-	if (!(nxi->nx_flags & APFS_READWRITE))
-		return;
+	int err;
 
 	/*
 	 * Only update the backup when the last volume is getting unmounted.
@@ -180,7 +186,7 @@ static void apfs_make_super_copy(struct super_block *sb)
 	 * release the nxi.
 	 */
 	mutex_lock(&nxs_mutex);
-	if (nxi->nx_refcnt > 1)
+	if (!(nxi->nx_flags & APFS_READWRITE) || nxi->nx_refcnt > 1)
 		goto out_unlock;
 
 	bh = apfs_sb_bread(sb, APFS_NX_BLOCK_NUM);
@@ -190,6 +196,9 @@ static void apfs_make_super_copy(struct super_block *sb)
 	}
 	memcpy(bh->b_data, nxi->nx_raw, sb->s_blocksize);
 	mark_buffer_dirty(bh);
+	err = sync_dirty_buffer(bh);
+	if (err)
+		apfs_err(sb, "failed to sync block zero (err:%d)", err);
 	brelse(bh);
 out_unlock:
 	mutex_unlock(&nxs_mutex);
@@ -242,8 +251,8 @@ static int apfs_check_fusion_uuid(struct super_block *sb)
 
 	/* Tier 2 also has a copy of the superblock in block zero */
 	bh = apfs_sb_bread(sb, nxi->nx_tier2_bno);
-	if (IS_ERR(bh))
-		return PTR_ERR(bh);
+	if (!bh)
+		return -EIO;
 	tier2_raw = (struct apfs_nx_superblock *)bh->b_data;
 	import_uuid(&tier2_uuid, tier2_raw->nx_fusion_uuid);
 	brelse(bh);
@@ -333,8 +342,13 @@ static int apfs_read_main_super(struct super_block *sb)
 		goto out;
 	}
 	desc_blocks = le32_to_cpu(msb_raw->nx_xp_desc_blocks);
-	if (desc_blocks > 10000) { /* Arbitrary loop limit, is it enough? */
-		apfs_err(sb, "too many checkpoint descriptors?");
+	if (!desc_blocks || desc_blocks > 10000) { /* Arbitrary loop limit, is it enough? */
+		apfs_err(sb, "invalid checkpoint descriptor block count (%u)", desc_blocks);
+		err = -EFSCORRUPTED;
+		goto out;
+	}
+	if (!le32_to_cpu(msb_raw->nx_xp_data_blocks)) {
+		apfs_err(sb, "checkpoint data area has zero blocks");
 		err = -EFSCORRUPTED;
 		goto out;
 	}
@@ -907,9 +921,20 @@ static void apfs_put_super(struct super_block *sb)
 	/* Cleanups won't reschedule themselves during unmount */
 	flush_work(&sbi->s_orphan_cleanup_work);
 
-	/* We are about to commit anyway */
+	/*
+	 * On a writable unmount we are about to commit immediately. On a
+	 * read-only unmount, avoid canceling another writable sibling volume's
+	 * pending commit work; only ensure t_work no longer references this sb.
+	 */
 	trans = &APFS_NXI(sb)->nx_transaction;
-	cancel_delayed_work_sync(&trans->t_work);
+	if (!sb_rdonly(sb)) {
+		cancel_delayed_work_sync(&trans->t_work);
+	} else {
+		down_write(&APFS_NXI(sb)->nx_big_sem);
+		if (trans->t_work_sb == sb)
+			trans->t_work_sb = NULL;
+		up_write(&APFS_NXI(sb)->nx_big_sem);
+	}
 
 	/* Stop flushing orphans and update the volume as needed */
 	if (!(sb->s_flags & SB_RDONLY)) {
@@ -961,6 +986,7 @@ fail:
 	sbi->s_cat_root = NULL;
 	apfs_unset_omap(sb);
 	apfs_unmap_volume_super(sb);
+	apfs_crypto_free(&sbi->s_crypto);
 }
 
 static struct kmem_cache *apfs_inode_cachep;
@@ -1075,6 +1101,19 @@ static int apfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	int err;
 
 	down_read(&nxi->nx_big_sem);
+	if (!nxi->nx_eph_list) {
+		up_read(&nxi->nx_big_sem);
+		down_write(&nxi->nx_big_sem);
+		if (!nxi->nx_eph_list) {
+			err = apfs_read_ephemeral_objects(sb);
+			if (err) {
+				up_write(&nxi->nx_big_sem);
+				apfs_err(sb, "failed to read the ephemeral objects");
+				return err;
+			}
+		}
+		downgrade_write(&nxi->nx_big_sem);
+	}
 	msb_raw = nxi->nx_raw;
 	vol = sbi->s_vsb_raw;
 
@@ -1144,34 +1183,49 @@ static int apfs_show_options(struct seq_file *seq, struct dentry *root)
 
 int apfs_sync_fs(struct super_block *sb, int wait)
 {
-	int err;
+	if (sb_rdonly(sb))
+		return 0;
 
 	/* TODO: actually start the commit and return without waiting? */
 	if (wait == 0)
 		return 0;
 
-	err = apfs_transaction_start(sb, APFS_TRANS_SYNC);
-	if (err)
-		return err;
-	APFS_SB(sb)->s_nxi->nx_transaction.t_state |= APFS_NX_TRANS_FORCE_COMMIT;
-	err = apfs_transaction_commit(sb);
-	if (err)
-		apfs_transaction_abort(sb);
-	return err;
+	return apfs_transaction_sync(sb);
 }
 
-/* Only supports read-only remounts, everything else is silently ignored */
+/* Only supports read-only remounts; never transitions a read-only mount to RW */
 static int apfs_remount(struct super_block *sb, int *flags, char *data)
 {
+	struct apfs_sb_info *sbi = APFS_SB(sb);
 	int err = 0;
+
+	if (sb_rdonly(sb)) {
+		if (!(*flags & SB_RDONLY)) {
+			apfs_warn(sb, "cannot remount read-only APFS volume read-write");
+			return -EROFS;
+		}
+		return 0;
+	}
+
+	if (!(*flags & SB_RDONLY) &&
+	    (sbi->s_crypto.enabled || apfs_vol_is_encrypted(sb)) &&
+	    !apfs_vol_is_sw_crypto_rw_capable(sb)) {
+		apfs_warn(sb, "cannot remount encrypted volume read-write");
+		return -EROFS;
+	}
 
 	err = sync_filesystem(sb);
 	if (err)
 		return err;
 
-	/* TODO: race? Could a new transaction have started already? */
-	if (*flags & SB_RDONLY)
-		sb->s_flags |= SB_RDONLY;
+	if (*flags & SB_RDONLY) {
+		err = apfs_transaction_force_ro(sb);
+		if (err)
+			return err;
+		cancel_work_sync(&sbi->s_orphan_cleanup_work);
+		apfs_notice(sb, "volume remounted read-only");
+		return 0;
+	}
 
 	/*
 	 * TODO: readwrite remounts seem simple enough, but I worry about
@@ -1250,10 +1304,16 @@ static void parse_options_set_flags(struct super_block *sb, struct apfs_sb_info 
 {
 	struct apfs_nxsb_info *nxi = sbi->s_nxi;
 
+	if (!sb_rdonly(sb) && (PAGE_SIZE != 4096 || PAGE_SIZE != sb->s_blocksize)) {
+		apfs_warn(sb, "writes disabled because page size (%lu) or block size (%lu) is unsupported for writes",
+			  PAGE_SIZE, sb->s_blocksize);
+		sb->s_flags |= SB_RDONLY;
+	}
+	if (sb_rdonly(sb))
+		nx_flags &= ~APFS_READWRITE;
+
 	apfs_set_nx_flags(sb, nx_flags);
 	if (!(sb->s_flags & SB_RDONLY)) {
-		if (PAGE_SIZE != 4096)
-			apfs_warn(sb, "your system's page size (%lu) is untested for writes", PAGE_SIZE);
 		if (nxi->nx_flags & APFS_READWRITE) {
 			apfs_notice(sb, "experimental write support is enabled");
 		} else {
@@ -1342,13 +1402,19 @@ static int parse_options(struct apfs_sb_info *sbi, char *options)
 				return -EINVAL;
 			}
 			break;
-		case Opt_vol:
-			err = match_int(&args[0], &sbi->s_vol_nr);
-			if (err) {
+		case Opt_vol: {
+			char vol_buf[16];
+			u32 vol_nr;
+
+			if (match_strlcpy(vol_buf, &args[0], sizeof(vol_buf)) >= sizeof(vol_buf) ||
+			    kstrtou32(vol_buf, 10, &vol_nr) ||
+			    vol_nr > INT_MAX) {
 				apfs_err(NULL, "invalid volume number");
 				return -EINVAL;
 			}
+			sbi->s_vol_nr = vol_nr;
 			break;
+		}
 		case Opt_snap:
 			kfree(sbi->s_snap_name);
 			sbi->s_snap_name = match_strdup(&args[0]);
@@ -1478,6 +1544,94 @@ static int apfs_check_nx_features(struct super_block *sb)
 }
 
 /**
+ * apfs_force_encrypted_ro - Force an encrypted volume mount read-only
+ * @sb: superblock structure
+ *
+ * Sets SB_RDONLY and clears APFS_READWRITE from the container flags when this
+ * is the sole mounted volume so unmount cannot dirty block 0 via
+ * apfs_make_super_copy().
+ */
+static void apfs_force_encrypted_ro(struct super_block *sb)
+{
+	struct apfs_nxsb_info *nxi = APFS_NXI(sb);
+
+	if (!sb_rdonly(sb)) {
+		apfs_warn(sb, "encrypted volume mounted read-only for data safety");
+		sb->s_flags |= SB_RDONLY;
+	}
+
+	mutex_lock(&nxs_mutex);
+	if (nxi->nx_refcnt == 1)
+		nxi->nx_flags &= ~APFS_READWRITE;
+	mutex_unlock(&nxs_mutex);
+}
+
+/**
+ * apfs_keylocker_is_plaintext - Check if the container keylocker is absent or unencrypted
+ * @sb: superblock structure
+ *
+ * Returns true if the container has no keylocker range or its blocks form a
+ * valid plaintext APFS keybag object with a matching Fletcher-64 checksum.
+ */
+static bool apfs_keylocker_is_plaintext(struct super_block *sb)
+{
+	struct apfs_nx_superblock *msb_raw = APFS_NXI(sb)->nx_raw;
+	u64 start = le64_to_cpu(msb_raw->nx_keylocker.pr_start_paddr);
+	u64 count = le64_to_cpu(msb_raw->nx_keylocker.pr_block_count);
+	struct buffer_head *bh;
+	struct apfs_obj_phys *obj;
+	struct apfs_kb_locker *locker;
+	bool plaintext = false;
+
+	if (start == 0 || count == 0)
+		return true;
+	/* Cap at 256 KiB so apfs_fletcher64() cannot overflow sum2 */
+	if (count > (256U * 1024) >> sb->s_blocksize_bits)
+		return false;
+
+	bh = apfs_sb_bread(sb, start);
+	if (!bh)
+		return false;
+
+	if (sb->s_blocksize >= sizeof(*obj) + sizeof(*locker)) {
+		obj = (struct apfs_obj_phys *)bh->b_data;
+		locker = (struct apfs_kb_locker *)(obj + 1);
+		if (le32_to_cpu(obj->o_type) == APFS_OBJECT_TYPE_KEYBAG &&
+		    le16_to_cpu(locker->kl_version) == APFS_KEYBAG_VERSION) {
+			if (count == 1) {
+				plaintext = apfs_obj_verify_csum(sb, bh);
+			} else {
+				u32 total_len = (u32)count << sb->s_blocksize_bits;
+				char *kbuf = vmalloc(total_len);
+				u64 i;
+
+				if (kbuf) {
+					bool read_ok = true;
+
+					memcpy(kbuf, bh->b_data, sb->s_blocksize);
+					for (i = 1; i < count; i++) {
+						struct buffer_head *kbh = apfs_sb_bread(sb, start + i);
+
+						if (!kbh) {
+							read_ok = false;
+							break;
+						}
+						memcpy(kbuf + ((size_t)i << sb->s_blocksize_bits),
+						       kbh->b_data, sb->s_blocksize);
+						brelse(kbh);
+					}
+					if (read_ok)
+						plaintext = apfs_multiblock_verify_csum(kbuf, total_len);
+					vfree(kbuf);
+				}
+			}
+		}
+	}
+	brelse(bh);
+	return plaintext;
+}
+
+/**
  * apfs_check_vol_features - Check for unsupported features in the volume
  * @sb: superblock structure
  *
@@ -1511,10 +1665,12 @@ static int apfs_check_vol_features(struct super_block *sb)
 		}
 		apfs_warn(sb, "volume has dataless snapshots");
 	}
-	if (features & APFS_INCOMPAT_ENC_ROLLED) {
-		apfs_warn(sb, "encrypted volumes are not supported");
+	if (le64_to_cpu(vsb_raw->apfs_er_state_oid) != 0) {
+		apfs_warn(sb, "unfinished encryption rolling is not supported");
 		return -EINVAL;
 	}
+	if (features & APFS_INCOMPAT_ENC_ROLLED)
+		apfs_info(sb, "volume has completed encryption rolling");
 	if (features & APFS_INCOMPAT_INCOMPLETE_RESTORE) {
 		apfs_warn(sb, "incomplete restore is not supported");
 		return -EINVAL;
@@ -1544,11 +1700,6 @@ static int apfs_check_vol_features(struct super_block *sb)
 	 */
 	if (features & APFS_INCOMPAT_EXTENT_PREALLOC_FLAG)
 		apfs_warn(sb, "extent prealloc flag is set");
-
-	features = le64_to_cpu(vsb_raw->apfs_fs_flags);
-	/* Some encrypted volumes are readable anyway */
-	if (!(features & APFS_FS_UNENCRYPTED))
-		apfs_warn(sb, "volume is encrypted, may not be read correctly");
 
 	features = le64_to_cpu(vsb_raw->apfs_readonly_compatible_features);
 	if (features & ~APFS_SUPPORTED_ROCOMPAT_MASK) {
@@ -1597,7 +1748,6 @@ static int apfs_setup_bdi(struct super_block *sb)
 #else
 	bdi_sb->capabilities |= BDI_CAP_NO_WRITEBACK | BDI_CAP_NO_ACCT_DIRTY;
 #endif
-
 	return 0;
 }
 
@@ -1662,6 +1812,75 @@ static int apfs_fill_super(struct super_block *sb, void *data, int silent)
 	err = apfs_check_vol_features(sb);
 	if (err)
 		goto failed_omap;
+
+	/*
+	 * Initialize XTS-AES volume crypto before reading the catalog tree,
+	 * since encrypted volumes encrypt their catalog B-tree nodes on disk.
+	 * Experimental read-write is only permitted for unlocked software-
+	 * encrypted APFS_FS_ONEKEY volumes on 4 KiB page/block setups when no
+	 * other volume in the same container is already mounted read-write;
+	 * all other encrypted volumes and unencrypted siblings in encrypted
+	 * containers are forced read-only.
+	 */
+	{
+		bool keylocker_plain = apfs_keylocker_is_plaintext(sb);
+		bool vol_encrypted = apfs_vol_is_encrypted(sb);
+
+		if (vol_encrypted) {
+			if (!keylocker_plain) {
+				err = apfs_crypto_init(sb, &sbi->s_crypto,
+						       sbi->s_vsb_raw->apfs_vol_uuid);
+				if (err == -ENOKEY) {
+					/*
+					 * Some multi-volume containers clear
+					 * APFS_FS_UNENCRYPTED on sibling volumes that
+					 * have no keybag entries. Let apfs_read_catalog()
+					 * fail with -ENOKEY if any metadata node is
+					 * actually marked APFS_OMAP_VAL_ENCRYPTED.
+					 */
+					apfs_warn(sb, "continuing read-only without volume key; encrypted nodes will fail with -ENOKEY");
+				} else if (err) {
+					goto failed_omap;
+				}
+			} else {
+				apfs_info(sb, "volume has APFS_FS_UNENCRYPTED clear but container keybag is absent or plaintext; mounting read-only without decryption");
+			}
+		}
+
+		if (!keylocker_plain && !vol_encrypted) {
+			if (!sb_rdonly(sb)) {
+				apfs_warn(sb, "container has an encrypted keybag; forcing read-only mount for data safety");
+				sb->s_flags |= SB_RDONLY;
+			}
+			apfs_force_encrypted_ro(sb);
+		} else if (vol_encrypted && !apfs_vol_is_sw_crypto_rw_capable(sb)) {
+			apfs_force_encrypted_ro(sb);
+		} else if (vol_encrypted && !sb_rdonly(sb)) {
+			struct apfs_nxsb_info *nxi = APFS_NXI(sb);
+			struct apfs_sb_info *curr;
+			bool sibling_rw = false;
+
+			mutex_lock(&nxs_mutex);
+			list_for_each_entry(curr, &nxi->vol_list, list) {
+				if (curr != sbi && curr->s_vobject.sb &&
+				    !sb_rdonly(curr->s_vobject.sb)) {
+					sibling_rw = true;
+					break;
+				}
+			}
+			if (sibling_rw) {
+				sb->s_flags |= SB_RDONLY;
+				if (nxi->nx_refcnt == 1)
+					nxi->nx_flags &= ~APFS_READWRITE;
+			}
+			mutex_unlock(&nxs_mutex);
+
+			if (sibling_rw)
+				apfs_warn(sb, "another volume in this container is already mounted read-write; forcing read-only mount");
+			else
+				apfs_notice(sb, "experimental encrypted read-write enabled (APFS_FS_ONEKEY)");
+		}
+	}
 
 	/*
 	 * The omap needs to be set before the call to apfs_read_catalog().
@@ -1740,6 +1959,7 @@ failed_private_dir:
 failed_cat:
 	apfs_unset_omap(sb);
 failed_omap:
+	apfs_crypto_free(&sbi->s_crypto);
 	apfs_unmap_volume_super(sb);
 failed_volume:
 	up_read(&APFS_NXI(sb)->nx_big_sem);
@@ -1987,13 +2207,13 @@ static struct dentry *apfs_mount(struct file_system_type *fs_type, int flags,
 	struct apfs_blkdev_info *bd_info = NULL, *tier2_info = NULL;
 	int error = 0;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
-	blk_mode_t mode = sb_open_mode(fc->sb_flags);
+	blk_mode_t mode;
 	void *data = fc->fs_private;
 	const char *dev_name = fc->source;
 
 	sbi = fc->s_fs_info;
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0) || RHEL_VERSION_GE(9, 4)
-	blk_mode_t mode = sb_open_mode(flags);
+	blk_mode_t mode;
 #else
 	fmode_t mode = FMODE_READ | FMODE_EXCL;
 #endif
@@ -2009,17 +2229,47 @@ static struct dentry *apfs_mount(struct file_system_type *fs_type, int flags,
 		goto out_free_sbi;
 #endif
 
-	/* Make sure that snapshots are mounted read-only */
-	if (sbi->s_snap_name)
+	/*
+	 * Force read-only before opening the block device when mounting a
+	 * snapshot, on non-4 KiB page-size kernels (e.g. 16 KiB ARM64/Asahi),
+	 * or when the user did not opt in to experimental writes, so read-only
+	 * mounts never open the block device writable.
+	 */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+	if (sbi->s_snap_name) {
 		fc->sb_flags |= SB_RDONLY;
+	} else if (!(fc->sb_flags & SB_RDONLY) && !(sbi->s_mount_opt & APFS_READWRITE)) {
+		pr_warn("apfs: experimental writes disabled to avoid data loss\n");
+		pr_warn("apfs: if you really want them, check the README\n");
+		fc->sb_flags |= SB_RDONLY;
+	} else if (!(fc->sb_flags & SB_RDONLY) && PAGE_SIZE != 4096) {
+		pr_warn("apfs: writes disabled on %lu-byte page-size kernel to avoid corruption\n",
+			(unsigned long)PAGE_SIZE);
+		fc->sb_flags |= SB_RDONLY;
+	}
+	if (fc->sb_flags & SB_RDONLY)
+		sbi->s_mount_opt &= ~APFS_READWRITE;
+	mode = sb_open_mode(fc->sb_flags);
 #else
+	if (sbi->s_snap_name) {
 		flags |= SB_RDONLY;
-#endif
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0) && !RHEL_VERSION_GE(9, 4)
+	} else if (!(flags & SB_RDONLY) && !(sbi->s_mount_opt & APFS_READWRITE)) {
+		pr_warn("apfs: experimental writes disabled to avoid data loss\n");
+		pr_warn("apfs: if you really want them, check the README\n");
+		flags |= SB_RDONLY;
+	} else if (!(flags & SB_RDONLY) && PAGE_SIZE != 4096) {
+		pr_warn("apfs: writes disabled on %lu-byte page-size kernel to avoid corruption\n",
+			(unsigned long)PAGE_SIZE);
+		flags |= SB_RDONLY;
+	}
+	if (flags & SB_RDONLY)
+		sbi->s_mount_opt &= ~APFS_READWRITE;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 5, 0) || RHEL_VERSION_GE(9, 4)
+	mode = sb_open_mode(flags);
+#else
 	if (!(flags & SB_RDONLY))
 		mode |= FMODE_WRITE;
+#endif
 #endif
 
 	error = apfs_attach_nxi(sbi, dev_name, mode);
@@ -2146,8 +2396,9 @@ static void apfs_free_sb_info(struct super_block *sb)
 	sbi->s_snap_name = NULL;
 	kfree(sbi->s_tier2_path);
 	sbi->s_tier2_path = NULL;
+	apfs_crypto_free(&sbi->s_crypto);
 	if (sbi->s_dflt_pfk)
-		kfree(sbi->s_dflt_pfk);
+		apfs_kfree_sensitive(sbi->s_dflt_pfk);
 	kfree(sbi);
 	sbi = NULL;
 }
@@ -2185,7 +2436,8 @@ static int apfs_set_super_fc(struct super_block *sb, struct fs_context *fc)
 static int apfs_reconfigure(struct fs_context *fc)
 {
 	struct super_block *sb = fc->root->d_sb;
-	int flags = fc->sb_flags;
+	int flags = (sb->s_flags & ~fc->sb_flags_mask) |
+		    (fc->sb_flags & fc->sb_flags_mask);
 
 	return apfs_remount(sb, &flags, fc->fs_private);
 }
