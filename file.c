@@ -205,7 +205,7 @@ const struct file_operations apfs_file_operations = {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 3, 0)
 
 /* generic_block_fiemap() was removed at this point, so we keep a copy */
-# if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+# if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0) || RHEL_VERSION_GE(9, 9)
 
 #include <linux/fiemap.h>
 
