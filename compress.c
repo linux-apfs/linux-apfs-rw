@@ -465,7 +465,7 @@ static int apfs_compress_readpage(struct file *filp, struct page *page)
 	loff_t off;
 
 	/* Mostly copied from ext4_read_inline_page() */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0) || RHEL_VERSION_GE(10, 3)
 	off = page_folio(page)->index << PAGE_SHIFT;
 #else
 	off = page->index << PAGE_SHIFT;

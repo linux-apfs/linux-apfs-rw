@@ -12,7 +12,7 @@
 typedef int vm_fault_t;
 #endif
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0) || RHEL_VERSION_GE(10, 3)
 static void wait_for_stable_page(struct page *page)
 {
 	return folio_wait_stable(page_folio(page));
@@ -72,7 +72,7 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 	}
 
 	size = i_size_read(inode);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0) || RHEL_VERSION_GE(10, 3)
 	if (page_folio(page)->index == size >> PAGE_SHIFT)
 #else
 	if (page->index == size >> PAGE_SHIFT)
