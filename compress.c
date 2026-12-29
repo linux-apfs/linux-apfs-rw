@@ -120,6 +120,7 @@ static int apfs_compress_file_open(struct inode *inode, struct file *filp)
 		res = -ENOMEM;
 		goto fail;
 	}
+	memset(fd->buf, 0, APFS_COMPRESS_BLOCK);
 	fd->bufblk = -1;
 
 	is_rsrc = apfs_compress_is_rsrc(le32_to_cpu(fd->hdr.algo));
