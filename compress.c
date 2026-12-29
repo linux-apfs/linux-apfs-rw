@@ -177,8 +177,10 @@ static int apfs_compress_file_read_block(struct apfs_compress_file_data *fd, lof
 			apfs_err(sb, "failed to read resource data header");
 			return res;
 		}
-		if (block >= le32_to_cpu(cd.num))
-			return 0;
+		if (block >= le32_to_cpu(cd.num)) {
+			apfs_err(sb, "attempted out-of-bounds read of compressed block");
+			return -EFSCORRUPTED;
+		}
 
 		blk_off = doffs + sizeof(cd) + sizeof(blk) * block;
 		res = apfs_compressed_data_read(comp_data, &blk, sizeof(blk), blk_off);
@@ -469,7 +471,7 @@ static int apfs_compress_readpage(struct file *filp, struct page *page)
 	}
 
 	/* Mostly copied from ext4_read_inline_page() */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0) || RHEL_VERSION_GE(10, 3)
 	off = (loff_t)page_folio(page)->index << PAGE_SHIFT;
 #else
 	off = (loff_t)page->index << PAGE_SHIFT;

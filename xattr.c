@@ -764,6 +764,37 @@ static int apfs_xattr_dstream_from_query(struct apfs_query *query, struct apfs_d
 	return 0;
 }
 
+/*
+ * We don't want ENODATA and EEXIST errors to get propagated to the caller of
+ * apfs_xattr_set(), because they could get mistaken for the XATTR_REPLACE and
+ * XATTR_CREATE versions of those errors, and the transaction wouldn't get
+ * aborted. This really shows that I shouldn't have used those error codes
+ * internally in the driver...
+ */
+static int apfs_xattr_err(int err)
+{
+	if (err == -ENODATA || err == -EEXIST)
+		return -EFSCORRUPTED;
+	return err;
+}
+
+static int apfs_xattr_dstream_cleanup(int err, struct apfs_dstream_info *dstream)
+{
+	struct super_block *sb = NULL;
+	int trunc_err;
+
+	if (!dstream)
+		return err;
+	sb = dstream->ds_sb;
+
+	trunc_err = apfs_truncate(dstream, 0);
+	if (trunc_err) {
+		apfs_err(sb, "truncation failed for dstream 0x%llx (err: %d)", dstream->ds_id, trunc_err);
+		err = apfs_xattr_err(trunc_err);
+	}
+	return err;
+}
+
 /**
  * apfs_xattr_set - Write a named attribute
  * @inode:	inode the attribute will belong to
@@ -791,7 +822,6 @@ static int __apfs_xattr_set(struct inode *inode, const char *name,
 	bool need_dstream = false;
 	size_t max_rec_space;
 	int ret, cleanup_err;
-
 	query = apfs_alloc_query(sbi->s_cat_root, NULL /* parent */);
 	if (!query)
 		return -ENOMEM;
@@ -802,10 +832,14 @@ static int __apfs_xattr_set(struct inode *inode, const char *name,
 	if (ret) {
 		if (ret != -ENODATA) {
 			apfs_err(sb, "query failed for id 0x%llx (%s)", cnid, name);
+			ret = apfs_xattr_err(ret);
+			goto done;
+		} else if (flags & XATTR_REPLACE) {
+			goto done;
+		} else if (!value) {
+			ret = 0;
 			goto done;
 		}
-		if ((flags & XATTR_REPLACE) || !value)
-			goto done;
 	} else {
 		struct apfs_xattr_val *old_raw;
 
@@ -825,6 +859,7 @@ static int __apfs_xattr_set(struct inode *inode, const char *name,
 			ret = apfs_delete_xattr(query);
 			if (ret) {
 				apfs_err(sb, "xattr deletion failed");
+				ret = apfs_xattr_err(ret);
 			} else {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
 				inode->i_ctime = current_time(inode);
@@ -835,16 +870,18 @@ static int __apfs_xattr_set(struct inode *inode, const char *name,
 			}
 			goto done;
 		}
+		/* Remember the old dstream to clean it up later */
 		ret = apfs_xattr_dstream_from_query(query, &old_dstream);
 		if (ret) {
 			apfs_err(sb, "failed to get the old dstream");
+			ret = apfs_xattr_err(ret);
 			goto done;
 		}
 	}
 
 	key_len = apfs_build_xattr_key(name, cnid, &raw_key);
 	if (key_len < 0) {
-		ret = key_len;
+		ret = apfs_xattr_err(key_len);
 		goto done;
 	}
 
@@ -864,7 +901,7 @@ static int __apfs_xattr_set(struct inode *inode, const char *name,
 
 		valid_dstream = apfs_create_xattr_dstream(sb, value, size);
 		if (IS_ERR(valid_dstream)) {
-			ret = PTR_ERR(valid_dstream);
+			ret = apfs_xattr_err(PTR_ERR(valid_dstream));
 			valid_dstream = NULL;
 			apfs_err(sb, "failed to set xattr dstream for ino 0x%llx", cnid);
 			goto done;
@@ -880,10 +917,12 @@ static int __apfs_xattr_set(struct inode *inode, const char *name,
 		ret = apfs_btree_query(sb, &query);
 		if (existed && ret) {
 			apfs_err(sb, "xattr vanished during dstream creation");
+			ret = apfs_xattr_err(ret);
 			goto done;
 		}
 		if (!existed && ret != -ENODATA) {
 			apfs_err(sb, "re-query failed for id 0x%llx (%s)", cnid, name);
+			ret = apfs_xattr_err(ret);
 			goto done;
 		}
 		val_len = apfs_build_dstream_xattr_val(valid_dstream, &raw_val);
@@ -891,7 +930,7 @@ static int __apfs_xattr_set(struct inode *inode, const char *name,
 		val_len = apfs_build_inline_xattr_val(value, size, &raw_val);
 	}
 	if (val_len < 0) {
-		ret = val_len;
+		ret = apfs_xattr_err(val_len);
 		goto done;
 	}
 
@@ -905,6 +944,7 @@ static int __apfs_xattr_set(struct inode *inode, const char *name,
 		ret = apfs_btree_replace(query, raw_key, key_len, raw_val, val_len);
 	if (ret) {
 		apfs_err(sb, "insertion/update failed for id 0x%llx (%s)", cnid, name);
+		ret = apfs_xattr_err(ret);
 		goto done;
 	}
 
@@ -919,19 +959,19 @@ static int __apfs_xattr_set(struct inode *inode, const char *name,
 	if (old_dstream) {
 		cleanup_err = apfs_xattr_dstream_release(old_dstream);
 		if (cleanup_err) {
-			ret = cleanup_err;
+			ret = apfs_xattr_err(cleanup_err);
 			apfs_err(sb, "truncation failed for dstream 0x%llx", old_dstream->ds_id);
 		}
 	}
 
 done:
 	kfree(old_dstream);
-	if (ret && valid_dstream)
-		apfs_truncate(valid_dstream, 0);
-	kfree(valid_dstream);
 	kfree(raw_val);
 	kfree(raw_key);
 	apfs_free_query(query);
+	if (ret != 0)
+		ret = apfs_xattr_dstream_cleanup(ret, valid_dstream);
+	kfree(valid_dstream);
 	return ret;
 }
 

@@ -12,7 +12,7 @@
 typedef int vm_fault_t;
 #endif
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0) || RHEL_VERSION_GE(10, 3)
 static void wait_for_stable_page(struct page *page)
 {
 	return folio_wait_stable(page_folio(page));
@@ -71,7 +71,7 @@ retry:
 	wait_for_stable_page(page);
 
 	size = i_size_read(inode);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0) || RHEL_VERSION_GE(10, 3)
 	if (((loff_t)page_folio(page)->index << PAGE_SHIFT) >= size) {
 #else
 	if (((loff_t)page->index << PAGE_SHIFT) >= size) {
@@ -104,7 +104,7 @@ retry:
 #endif
 	}
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0) || RHEL_VERSION_GE(10, 3)
 	if (page_folio(page)->index == size >> PAGE_SHIFT)
 #else
 	if (page->index == size >> PAGE_SHIFT)
@@ -243,7 +243,7 @@ const struct file_operations apfs_file_operations = {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 3, 0)
 
 /* generic_block_fiemap() was removed at this point, so we keep a copy */
-# if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+# if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0) || RHEL_VERSION_GE(9, 9)
 
 #include <linux/fiemap.h>
 

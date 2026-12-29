@@ -688,6 +688,7 @@ static int apfs_flush_free_queue(struct super_block *sb, unsigned int qid)
 		}
 	}
 
+	err = 0;
 fail:
 	apfs_node_free(fq_root);
 	return err;
@@ -1511,7 +1512,7 @@ static int apfs_main_free(struct super_block *sb, u64 bno)
 	chunk_idx = do_div(cib_idx, sm->sm_chunks_per_cib);
 
 	if (cib_idx >= sm->sm_cib_count) {
-		apfs_err(sb, "cib index out of bounds (%llu)", cib_idx);
+		apfs_err(sb, "attempting to read out-of-bounds cib 0x%llx", cib_idx);
 		return -EFSCORRUPTED;
 	}
 	cib_bno = apfs_spaceman_read_cib_addr(sb, cib_idx);
