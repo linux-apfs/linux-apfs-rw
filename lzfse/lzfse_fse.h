@@ -351,17 +351,21 @@ static __always_inline int fse_in_checked_flush64(fse_in_stream64 *s, const uint
 {
 	/* Get number of bits to add to bring us into the desired range. */
 	fse_bit_count nbits = (63 - s->accum_nbits) & -8;
-	/* Convert bits to bytes and decrement buffer address, then load new data. */
-	const uint8_t *buf = (*pbuf) - (nbits >> 3);
-	uint64_t incoming;
 
-	if (buf < buf_start)
-		return -1; /* out of range */
-	*pbuf = buf;
-	memcpy(&incoming, buf, 8);
-	/* Update the state object and verify its validity (in DEBUG). */
-	s->accum = (s->accum << nbits) | fse_mask_lsb64(incoming, nbits);
-	s->accum_nbits += nbits;
+	if (nbits > 0) {
+		size_t nbytes = nbits >> 3;
+		/* Convert bits to bytes and decrement buffer address, then load new data. */
+		const uint8_t *buf = (*pbuf) - nbytes;
+		uint64_t incoming = 0;
+
+		if (buf < buf_start)
+			return -1; /* out of range */
+		*pbuf = buf;
+		memcpy(&incoming, buf, nbytes);
+		/* Update the state object and verify its validity (in DEBUG). */
+		s->accum = (s->accum << nbits) | fse_mask_lsb64(incoming, nbits);
+		s->accum_nbits += nbits;
+	}
 	DEBUG_CHECK_INPUT_STREAM_PARAMETERS
 	return 0; // OK
 }
