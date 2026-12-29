@@ -32,9 +32,9 @@ static const char *apfs_get_link(struct dentry *dentry, struct inode *inode,
 
 	size = __apfs_xattr_get(inode, APFS_XATTR_NAME_SYMLINK,
 				NULL /* buffer */, 0 /* size */);
-	if (size < 0) { /* TODO: return a better error code */
+	if (size <= 0 || size > PATH_MAX) {
 		apfs_err(sb, "symlink size read failed");
-		err = size;
+		err = (size < 0) ? size : -EFSCORRUPTED;
 		goto fail;
 	}
 
