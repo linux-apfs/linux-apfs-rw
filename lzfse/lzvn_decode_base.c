@@ -346,6 +346,8 @@ sml_m:
 		return; /* source truncated */
 	M = (size_t)extract(opc, 0, 4);
 	PTR_LEN_INC(src_ptr, src_len, opc_len);
+	if (D > dst_ptr - state->dst_begin || D == 0)
+		goto invalid_match_distance;
 	goto copy_match;
 
 lrg_m:
@@ -362,6 +364,8 @@ lrg_m:
 		return; /* source truncated */
 	M = src_ptr[1] + 16;
 	PTR_LEN_INC(src_ptr, src_len, opc_len);
+	if (D > dst_ptr - state->dst_begin || D == 0)
+		goto invalid_match_distance;
 	goto copy_match;
 
 /*
