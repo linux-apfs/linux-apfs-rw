@@ -525,8 +525,8 @@ int apfs_ioc_take_snapshot(struct file *file, void __user *user_arg)
 	}
 
 	name_len = strnlen(arg->name, sizeof(arg->name));
-	if (name_len == sizeof(arg->name)) {
-		apfs_warn(sb, "snapshot name is too long (%d)", (int)name_len);
+	if (name_len == 0 || name_len == sizeof(arg->name)) {
+		apfs_warn(sb, "invalid snapshot name length (%d)", (int)name_len);
 		err = -EINVAL;
 		goto fail;
 	}
