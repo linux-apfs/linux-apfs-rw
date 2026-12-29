@@ -5,8 +5,12 @@
 #
 
 if command -v git >/dev/null 2>&1 && [ -d .git ]; then
-	GIT_COMMIT=$(git describe HEAD | tail -c 9)
-else
+	GIT_COMMIT=$(git describe --tags HEAD 2>/dev/null | tail -c 9)
+	if [ -z "$GIT_COMMIT" ]; then
+		GIT_COMMIT=$(git rev-parse --short=8 HEAD 2>/dev/null)
+	fi
+fi
+if [ -z "$GIT_COMMIT" ]; then
 	GIT_COMMIT="$(grep PACKAGE_VERSION dkms.conf | cut -d '"' -f2)?"
 fi
 

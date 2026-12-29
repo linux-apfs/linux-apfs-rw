@@ -201,72 +201,110 @@ out:
 	return err;
 }
 
+#define APFS_READDIR_BATCH 32
+
+struct apfs_dir_batch_entry {
+	u64 ino;
+	u8 type;
+	u16 name_len;
+	char *name;
+};
+
 static int apfs_readdir(struct file *file, struct dir_context *ctx)
 {
 	struct inode *inode = file_inode(file);
 	struct super_block *sb = inode->i_sb;
 	struct apfs_sb_info *sbi = APFS_SB(sb);
 	struct apfs_nxsb_info *nxi = APFS_NXI(sb);
-	struct apfs_query *query;
+	struct apfs_dir_batch_entry *batch;
 	u64 cnid = apfs_ino(inode);
-	loff_t pos;
 	bool hashed = apfs_is_normalization_insensitive(sb);
+	bool eof = false;
 	int err = 0;
-
-	down_read(&nxi->nx_big_sem);
 
 	/* Inode numbers might overflow here; follow btrfs in ignoring that */
 	if (!dir_emit_dots(file, ctx))
-		goto out;
+		return 0;
 
-	query = apfs_alloc_query(sbi->s_cat_root, NULL /* parent */);
-	if (!query) {
-		err = -ENOMEM;
-		goto out;
-	}
+	batch = kcalloc(APFS_READDIR_BATCH, sizeof(*batch), GFP_KERNEL);
+	if (!batch)
+		return -ENOMEM;
 
-	/* We want all the children for the cnid, regardless of the name */
-	apfs_init_drec_key(sb, cnid, NULL /* name */, 0 /* name_len */, &query->key);
-	query->flags = APFS_QUERY_CAT | APFS_QUERY_MULTIPLE | APFS_QUERY_EXACT;
+	while (!eof && !err) {
+		struct apfs_query *query;
+		loff_t pos = ctx->pos - 2;
+		int count = 0;
+		int i;
+		bool stopped = false;
 
-	pos = ctx->pos - 2;
-	while (1) {
-		struct apfs_drec drec;
-		/*
-		 * We query for the matching records, one by one. After we
-		 * pass ctx->pos we begin to emit them.
-		 *
-		 * TODO: Faster approach for large directories?
-		 */
+		down_read(&nxi->nx_big_sem);
 
-		err = apfs_btree_query(sb, &query);
-		if (err == -ENODATA) { /* Got all the records */
-			err = 0;
-			break;
-		}
-		if (err)
-			break;
-
-		err = apfs_drec_from_query(query, &drec, hashed);
-		if (err) {
-			apfs_alert(sb, "bad dentry record in directory 0x%llx",
-				   cnid);
+		query = apfs_alloc_query(sbi->s_cat_root, NULL /* parent */);
+		if (!query) {
+			err = -ENOMEM;
+			up_read(&nxi->nx_big_sem);
 			break;
 		}
 
-		err = 0;
-		if (pos <= 0) {
-			if (!dir_emit(ctx, drec.name, drec.name_len,
-				      drec.ino, drec.type))
+		/* We want all the children for the cnid, regardless of the name */
+		apfs_init_drec_key(sb, cnid, NULL /* name */, 0 /* name_len */, &query->key);
+		query->flags = APFS_QUERY_CAT | APFS_QUERY_MULTIPLE | APFS_QUERY_EXACT;
+
+		while (count < APFS_READDIR_BATCH) {
+			struct apfs_drec drec;
+
+			err = apfs_btree_query(sb, &query);
+			if (err == -ENODATA) { /* Got all the records */
+				eof = true;
+				err = 0;
 				break;
-			++ctx->pos;
-		}
-		pos--;
-	}
-	apfs_free_query(query);
+			}
+			if (err)
+				break;
 
-out:
-	up_read(&nxi->nx_big_sem);
+			err = apfs_drec_from_query(query, &drec, hashed);
+			if (err) {
+				apfs_alert(sb, "bad dentry record in directory 0x%llx",
+					   cnid);
+				break;
+			}
+
+			if (pos <= 0) {
+				char *name_copy = kmemdup(drec.name, drec.name_len,
+							  GFP_KERNEL);
+
+				if (!name_copy) {
+					err = -ENOMEM;
+					break;
+				}
+				batch[count].ino = drec.ino;
+				batch[count].type = drec.type;
+				batch[count].name_len = drec.name_len;
+				batch[count].name = name_copy;
+				count++;
+			}
+			pos--;
+		}
+		apfs_free_query(query);
+		up_read(&nxi->nx_big_sem);
+
+		/* Emit outside nx_big_sem so user-buffer faults cannot deadlock */
+		for (i = 0; i < count; i++) {
+			if (!stopped) {
+				if (!dir_emit(ctx, batch[i].name, batch[i].name_len,
+					      batch[i].ino, batch[i].type))
+					stopped = true;
+				else
+					++ctx->pos;
+			}
+			kfree(batch[i].name);
+			batch[i].name = NULL;
+		}
+		if (stopped)
+			break;
+	}
+
+	kfree(batch);
 	return err;
 }
 
@@ -404,6 +442,8 @@ static int apfs_create_dentry_rec(struct inode *inode, const struct qstr *qname,
 	if (!query)
 		return -ENOMEM;
 	apfs_init_drec_key(sb, parent_id, qname->name, qname->len, &query->key);
+	if (hashed)
+		query->key.name = qname->name;
 	query->flags |= APFS_QUERY_CAT;
 
 	ret = apfs_btree_query(sb, &query);
@@ -503,8 +543,10 @@ static int apfs_create_sibling_link_rec(struct dentry *dentry,
 	apfs_key_set_hdr(APFS_TYPE_SIBLING_LINK, apfs_ino(inode), &raw_key);
 	raw_key.sibling_id = cpu_to_le64(sibling_id);
 	val_len = apfs_build_sibling_val(dentry, &raw_val);
-	if (val_len < 0)
+	if (val_len < 0) {
+		ret = val_len;
 		goto fail;
+	}
 
 	ret = apfs_btree_insert(query, &raw_key, sizeof(raw_key), raw_val, val_len);
 	if (ret)
@@ -1448,6 +1490,44 @@ int apfs_rename(CONST_7_4 struct mnt_idmap *idmap, struct inode *old_dir,
 		}
 	}
 
+	if (S_ISDIR(old_inode->i_mode)) {
+		u64 old_parent_id = APFS_I(old_inode)->i_parent_id;
+
+		err = apfs_delete_dentry(old_dentry);
+		if (err) {
+			apfs_err(sb, "failed to delete old dir dentry");
+			goto out_undo_unlink_new;
+		}
+		err = apfs_create_dentry(new_dentry, old_inode);
+		if (err) {
+			apfs_err(sb, "failed to create new dir dentry");
+			apfs_undo_delete_dentry(old_dentry);
+			goto out_undo_unlink_new;
+		}
+		APFS_I(old_inode)->i_parent_id = apfs_ino(new_dir);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
+		old_inode->i_ctime = current_time(old_inode);
+#else
+		inode_set_ctime_current(old_inode);
+#endif
+		err = apfs_update_inode(old_inode, (char *)new_dentry->d_name.name);
+		if (err) {
+			apfs_err(sb, "failed to update renamed directory inode");
+			APFS_I(old_inode)->i_parent_id = old_parent_id;
+			apfs_undo_create_dentry(new_dentry);
+			apfs_undo_delete_dentry(old_dentry);
+			goto out_undo_unlink_new;
+		}
+		err = apfs_transaction_commit(sb);
+		if (err) {
+			APFS_I(old_inode)->i_parent_id = old_parent_id;
+			apfs_undo_create_dentry(new_dentry);
+			apfs_undo_delete_dentry(old_dentry);
+			goto out_undo_unlink_new;
+		}
+		return 0;
+	}
+
 	err = __apfs_link(old_dentry, new_dentry);
 	if (err) {
 		apfs_err(sb, "link failed for new dentry");
@@ -1481,11 +1561,12 @@ out_abort:
  * apfs_any_orphan_ino - Find the inode number for any orphaned regular file
  * @sb:		filesytem superblock
  * @ino_p:	on return, the inode number found
+ * @skip:	number of matching orphan entries to skip
  *
  * Returns 0 on success, or a negative error code in case of failure, which may
  * be -ENODATA if there are no orphan files.
  */
-int apfs_any_orphan_ino(struct super_block *sb, u64 *ino_p)
+int apfs_any_orphan_ino(struct super_block *sb, u64 *ino_p, int skip)
 {
 	struct apfs_sb_info *sbi = APFS_SB(sb);
 	struct apfs_query *query = NULL;
@@ -1526,7 +1607,12 @@ int apfs_any_orphan_ino(struct super_block *sb, u64 *ino_p)
 		err = apfs_orphan_name(drec.ino, &qname);
 		if (err)
 			goto out;
-		found = strcmp(drec.name, qname.name) == 0;
+		if (strcmp(drec.name, qname.name) == 0) {
+			if (skip > 0)
+				skip--;
+			else
+				found = true;
+		}
 		kfree(qname.name);
 		qname.name = NULL;
 	}

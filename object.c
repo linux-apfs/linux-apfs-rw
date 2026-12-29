@@ -5,6 +5,7 @@
 
 #include <linux/buffer_head.h>
 #include <linux/fs.h>
+#include <linux/string.h>
 #include "apfs.h"
 
 /*
@@ -309,6 +310,126 @@ struct buffer_head *apfs_read_object_block(struct super_block *sb, u64 bno, bool
 	set_buffer_csum(bh);
 	return bh;
 
+fail:
+	brelse(bh);
+	return ERR_PTR(err);
+}
+
+/**
+ * apfs_read_encrypted_object_block - CoW-read an encrypted virtual object block
+ * @sb:		filesystem superblock
+ * @bno:	current on-disk block number for the object
+ * @preserve:	don't free the old block (it belongs to a snapshot)
+ *
+ * Reads an encrypted virtual object block for writing. If the block is already
+ * in the current transaction, returns its in-memory plaintext buffer directly.
+ * Otherwise allocates a new block, decrypts the old ciphertext into the new
+ * block's buffer (keeping the old block's buffer cache entry as ciphertext),
+ * verifies its Fletcher-64 checksum, joins the new block to the transaction,
+ * and marks it BH_CSUM | BH_ENCRYPT so commit computes its checksum and
+ * encrypts it in-place with the new block's tweak.
+ *
+ * Returns the new plaintext buffer head on success, or an ERR_PTR on failure.
+ */
+struct buffer_head *apfs_read_encrypted_object_block(struct super_block *sb,
+						     u64 bno, bool preserve)
+{
+	struct apfs_sb_info *sbi = APFS_SB(sb);
+	struct apfs_nxsb_info *nxi = APFS_NXI(sb);
+	struct apfs_superblock *vsb_raw = NULL;
+	struct buffer_head *bh = NULL, *new_bh = NULL;
+	struct apfs_obj_phys *obj;
+	u32 type;
+	u64 new_bno;
+	int err;
+
+	if (sb_rdonly(sb)) {
+		apfs_err(sb, "attempted encrypted object CoW on read-only mount (bno 0x%llx)", bno);
+		return ERR_PTR(-EROFS);
+	}
+	if (!sbi->s_crypto.enabled) {
+		apfs_err(sb, "encrypted object block 0x%llx requires volume key", bno);
+		return ERR_PTR(-ENOKEY);
+	}
+
+	bh = apfs_sb_bread(sb, bno);
+	if (!bh) {
+		apfs_err(sb, "failed to read encrypted object block 0x%llx", bno);
+		return ERR_PTR(-EIO);
+	}
+
+	/* Already CoW'd into the current transaction as plaintext */
+	if (buffer_trans(bh))
+		return bh;
+
+	err = apfs_spaceman_allocate_block(sb, &new_bno, true /* backwards */);
+	if (err) {
+		apfs_err(sb, "block allocation failed");
+		goto fail;
+	}
+	new_bh = __apfs_getblk(sb, new_bno);
+	if (!new_bh) {
+		apfs_err(sb, "failed to map block for encrypted CoW (0x%llx)", new_bno);
+		err = -EIO;
+		goto fail;
+	}
+
+	lock_buffer(new_bh);
+	memcpy(new_bh->b_data, bh->b_data, sb->s_blocksize);
+	err = apfs_decrypt_buf(&sbi->s_crypto, new_bh->b_data, sb->s_blocksize,
+			       bno << (sb->s_blocksize_bits - APFS_CRYPTO_SECTOR_SHIFT));
+	if (err) {
+		clear_buffer_uptodate(new_bh);
+		memzero_explicit(new_bh->b_data, sb->s_blocksize);
+		unlock_buffer(new_bh);
+		goto fail_new;
+	}
+	if (!apfs_multiblock_verify_csum(new_bh->b_data, sb->s_blocksize)) {
+		apfs_err(sb, "checksum failed after decrypting object in block 0x%llx", bno);
+		clear_buffer_uptodate(new_bh);
+		memzero_explicit(new_bh->b_data, sb->s_blocksize);
+		unlock_buffer(new_bh);
+		err = -EFSBADCRC;
+		goto fail_new;
+	}
+	set_buffer_uptodate(new_bh);
+	unlock_buffer(new_bh);
+
+	obj = (struct apfs_obj_phys *)new_bh->b_data;
+	type = le32_to_cpu(obj->o_type);
+	ASSERT(!(type & (APFS_OBJ_EPHEMERAL | APFS_OBJ_PHYSICAL)));
+
+	if (!preserve) {
+		err = apfs_free_queue_insert(sb, bh->b_blocknr, 1);
+		if (err) {
+			apfs_err(sb, "free queue insertion failed for 0x%llx",
+				 (unsigned long long)bh->b_blocknr);
+			goto fail_scrub;
+		}
+	} else if ((type & APFS_OBJECT_TYPE_MASK) != APFS_OBJECT_TYPE_FS) {
+		vsb_raw = sbi->s_vsb_raw;
+		apfs_assert_in_transaction(sb, &vsb_raw->apfs_o);
+		le64_add_cpu(&vsb_raw->apfs_fs_alloc_count, 1);
+		le64_add_cpu(&vsb_raw->apfs_total_blocks_alloced, 1);
+	}
+
+	obj->o_xid = cpu_to_le64(nxi->nx_xid);
+	err = apfs_transaction_join(sb, new_bh);
+	if (err)
+		goto fail_scrub;
+
+	set_buffer_csum(new_bh);
+	apfs_transaction_mark_encrypt(sb, new_bh);
+	brelse(bh);
+	return new_bh;
+
+fail_scrub:
+	lock_buffer(new_bh);
+	clear_buffer_uptodate(new_bh);
+	memzero_explicit(new_bh->b_data, sb->s_blocksize);
+	unlock_buffer(new_bh);
+fail_new:
+	brelse(new_bh);
 fail:
 	brelse(bh);
 	return ERR_PTR(err);
