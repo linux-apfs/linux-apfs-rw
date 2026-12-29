@@ -282,9 +282,9 @@ unicode_t apfs_normalize_next(struct apfs_unicursor *cursor, bool case_fold)
 	u8 min_ccc;
 
 new_starter:
+	if (!total_len)
+		return 0;
 	if (likely(isascii(*utf8str))) {
-		if (!total_len)
-			return 0;
 		cursor->utf8curr = utf8str + 1;
 		cursor->total_len = total_len - 1;
 		if (case_fold)
