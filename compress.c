@@ -516,6 +516,8 @@ int apfs_compress_get_size(struct inode *inode, loff_t *size)
 	if (!apfs_compress_is_supported(le32_to_cpu(hdr.algo)))
 		return 1;
 
+	if (le64_to_cpu(hdr.size) > (u64)S64_MAX)
+		return 1;
 	*size = le64_to_cpu(hdr.size);
 	return 0;
 }
