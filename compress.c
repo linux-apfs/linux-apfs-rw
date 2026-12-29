@@ -465,6 +465,11 @@ static int apfs_compress_readpage(struct file *filp, struct page *page)
 	ssize_t ret;
 	loff_t off;
 
+	if (!filp || !filp->private_data) {
+		unlock_page(page);
+		return -EIO;
+	}
+
 	/* Mostly copied from ext4_read_inline_page() */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0) || RHEL_VERSION_GE(10, 3)
 	off = (loff_t)page_folio(page)->index << PAGE_SHIFT;
